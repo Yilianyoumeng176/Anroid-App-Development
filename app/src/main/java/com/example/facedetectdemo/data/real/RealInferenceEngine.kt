@@ -52,12 +52,31 @@ class RealInferenceEngine(
 
     private fun fillBgr(bmp: Bitmap) {
         bmp.getPixels(pixelBuf, 0, 80, 0, 0, 80, 80)
+        var sumR = 0; var sumG = 0; var sumB = 0
+        var minV = 255; var maxV = 0
         for (i in pixelBuf.indices) {
             val p = pixelBuf[i]
             val base = i * 3
-            bgrBuf[base + 0] = ( p         and 0xFF).toByte()  // B
-            bgrBuf[base + 1] = ((p shr 8)  and 0xFF).toByte()  // G
-            bgrBuf[base + 2] = ((p shr 16) and 0xFF).toByte()  // R
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            bgrBuf[base + 0] = b.toByte()
+            bgrBuf[base + 1] = g.toByte()
+            bgrBuf[base + 2] = r.toByte()
+            sumR += r; sumG += g; sumB += b
+            minV = minOf(minV, r, g, b); maxV = maxOf(maxV, r, g, b)
         }
+        val n = pixelBuf.size.toFloat()
+        android.util.Log.d("LiveInput", "avg R=${(sumR/n).toInt()} G=${(sumG/n).toInt()} B=${(sumB/n).toInt()} min=$minV max=$maxV")
+
+        // 采样 3 个位置，看 RGB 差值
+        for ((idx, tag) in listOf(20*80+20 to "TL", 40*80+40 to "C", 60*80+60 to "BR")) {
+            val p = pixelBuf[idx]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            android.util.Log.d("LiveInput", "$tag pixel R=$r G=$g B=$b R-B=${r-b}")
+        }
+
     }
 }

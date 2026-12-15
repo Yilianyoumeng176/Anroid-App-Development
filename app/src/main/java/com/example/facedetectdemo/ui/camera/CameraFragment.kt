@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.PointF
 import android.graphics.RectF
 import android.os.Bundle
 import android.os.SystemClock
@@ -30,91 +31,56 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.example.facedetectdemo.R
 import com.example.facedetectdemo.data.FaceRepository
 import com.example.facedetectdemo.data.local.MetricsManager
-import com.example.facedetectdemo.domain.LivenessSmoother
+import com.example.facedetectdemo.data.real.RealInferenceEngine
+import com.example.facedetectdemo.domain.model.FaceResult
 import com.example.facedetectdemo.domain.model.LivenessClass
-import com.example.facedetectdemo.domain.model.LivenessRawResult
 import com.example.facedetectdemo.domain.model.LivenessSmoothedResult
 import kotlinx.coroutines.launch
+import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.sqrt
 
 class CameraFragment : Fragment() {
 
-    // ---- 视图 ----
     private var previewView: PreviewView? = null
     private var overlayView: OverlayView? = null
     private var ivAlignedFace: ImageView? = null
     private var tvLiveness: TextView? = null
     private var tvBanner: TextView? = null
 
-    // ---- ViewModel ----
     private val viewModel: CameraViewModel by viewModels()
 
-    // ---- 线程池与信号量 ----
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var inferenceExecutor: ExecutorService
     private var maxInFlight = 2
     private var semaphore = Semaphore(maxInFlight)
 
-    // ---- JNI ----
+    // JNI：检测 & 识别（Fragment 路径）
     external fun initModel(assetManager: android.content.res.AssetManager): Boolean
     external fun detectFace(data: ByteArray, width: Int, height: Int): FloatArray?
-    external fun initLiveness(assetManager: android.content.res.AssetManager): Boolean
-    external fun checkLiveness3Class(
-        bgrData: ByteArray,
-        width: Int,
-        height: Int,
-        outProbs: FloatArray
-    ): Int
     external fun initFaceRec(assetManager: android.content.res.AssetManager): Boolean
     external fun extractFeature(data: ByteArray): FloatArray?
 
-    // ---- 活体平滑器 ----
-    private val livenessSmoother = LivenessSmoother(windowSize = 7)
-    private val livenessProbsBuf = FloatArray(3)
+    // 活体引擎（NativeLib 路径）
+    private var realEngine: RealInferenceEngine? = null
 
-    // ---- 防静态照片 ----
+    // 防静态照片
     private var lastRect: RectF? = null
     private var staticFrameCount = 0
 
-    // ---- 节流 ----
+    // UI 节流
     private var lastLivenessUiMs = 0L
 
-    // =============================================================
-    // Companion：供 RegisterFragment / StatusFragment 访问
-    // =============================================================
-    companion object {
-        // RegisterFragment 读取当前帧特征；识别成功时由本 Fragment 更新
-        @Volatile
-        var currentFrameFeature: FloatArray? = null
-
-        // 供 StatusFragment 调整配置（下次推理循环生效）
-        @JvmStatic
-        fun setInferenceThreads(n: Int) {
-            preferredInferenceThreads = n.coerceIn(1, 4)
-        }
-
-        @JvmStatic
-        fun setMaxInFlight(n: Int) {
-            preferredMaxInFlight = n.coerceIn(1, 8)
-        }
-
-        @Volatile
-        private var preferredInferenceThreads: Int = 1
-
-        @Volatile
-        private var preferredMaxInFlight: Int = 2
-
-        @JvmStatic
-        fun getPreferredInferenceThreads(): Int = preferredInferenceThreads
-
-        @JvmStatic
-        fun getPreferredMaxInFlight(): Int = preferredMaxInFlight
-    }
+    // 5 关键点对齐的标准坐标（112×112 ArcFace 模板）
+    private val standardLandmarks = floatArrayOf(
+        38.2946f, 51.6963f, 73.5318f, 51.5014f,
+        56.0252f, 71.7366f, 41.5493f, 92.3655f, 70.7299f, 92.2041f
+    )
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -140,7 +106,6 @@ class CameraFragment : Fragment() {
         tvLiveness = view.findViewById(R.id.tvLiveness)
         tvBanner = view.findViewById(R.id.tvBanner)
 
-        // 用 companion 里的当前配置初始化
         maxInFlight = preferredMaxInFlight
         semaphore = Semaphore(maxInFlight)
 
@@ -149,9 +114,7 @@ class CameraFragment : Fragment() {
         }
         val threads = preferredInferenceThreads
         inferenceExecutor = if (threads <= 1) {
-            Executors.newSingleThreadExecutor { r ->
-                Thread(r, "InferenceThread")
-            }
+            Executors.newSingleThreadExecutor { r -> Thread(r, "InferenceThread") }
         } else {
             Executors.newFixedThreadPool(threads) { r ->
                 Thread(r, "InferenceThread-${r.hashCode()}")
@@ -161,18 +124,26 @@ class CameraFragment : Fragment() {
         viewModel.setInferenceThreads(threads)
         viewModel.setMaxInFlight(maxInFlight)
 
-        // 加载模型
+        // 检测 & 识别模型
         initModel(requireContext().assets)
-        initLiveness(requireContext().assets)
         val recSuccess = initFaceRec(requireContext().assets)
         Log.d("CameraFragment", "特征识别模型加载: ${if (recSuccess) "成功" else "失败"}")
+
+        // 活体引擎
+        try {
+            val liveParamPath = copyAssetToFiles("live.param")
+            val liveBinPath = copyAssetToFiles("live.bin")
+            realEngine = RealInferenceEngine(liveParamPath, liveBinPath, 2)
+            val liveReady = realEngine?.init() == true
+            Log.d("CameraFragment", "活体模型加载: ${if (liveReady) "成功" else "失败"}")
+        } catch (e: Exception) {
+            Log.e("CameraFragment", "活体模型初始化失败", e)
+        }
 
         // 订阅 ViewModel
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.livenessResult.collect { r ->
-                    renderLiveness(r)
-                }
+                viewModel.livenessResult.collect { r -> renderLiveness(r) }
                 viewModel.banner.collect { msg ->
                     tvBanner?.text = msg ?: ""
                     tvBanner?.visibility = if (msg.isNullOrEmpty()) View.GONE else View.VISIBLE
@@ -180,7 +151,6 @@ class CameraFragment : Fragment() {
             }
         }
 
-        // 权限
         if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
         ) {
@@ -188,6 +158,16 @@ class CameraFragment : Fragment() {
         } else {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
+    }
+
+    private fun copyAssetToFiles(assetName: String): String {
+        val outFile = File(requireContext().filesDir, assetName)
+        if (!outFile.exists() || outFile.length() == 0L) {
+            requireContext().assets.open(assetName).use { input ->
+                outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        return outFile.absolutePath
     }
 
     private fun startCamera() {
@@ -210,7 +190,10 @@ class CameraFragment : Fragment() {
                             maxInFlight - semaphore.availablePermits()
                         )
 
+
                         val bitmap = imageProxy.toBitmap()
+                        val px = bitmap.getPixel(bitmap.width / 2, bitmap.height / 2)
+                        Log.d("CameraBitmap", "config=${bitmap.config} centerR=${(px shr 16) and 0xFF} G=${(px shr 8) and 0xFF} B=${px and 0xFF}")
                         val matrix = Matrix()
                         matrix.postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
                         matrix.postScale(-1f, 1f, bitmap.width / 2f, bitmap.height / 2f)
@@ -259,6 +242,7 @@ class CameraFragment : Fragment() {
     private fun processInferenceTask(bytes: ByteArray, w: Int, h: Int, finalBitmap: Bitmap) {
         val startTime = System.currentTimeMillis()
 
+        // 1. 检测
         val t1 = System.currentTimeMillis()
         val resultCoords = detectFace(bytes, w, h)
         val detectCost = System.currentTimeMillis() - t1
@@ -270,7 +254,7 @@ class CameraFragment : Fragment() {
                 ivAlignedFace?.setImageBitmap(null)
                 lastRect = null
                 staticFrameCount = 0
-                livenessSmoother.reset()
+                realEngine?.resetSmoother()
                 currentFrameFeature = null
                 viewModel.clearForNoFace()
             }
@@ -279,76 +263,84 @@ class CameraFragment : Fragment() {
 
         val coords = resultCoords.copyOfRange(0, 15)
         val rect = RectF(coords[0], coords[1], coords[2], coords[3])
-        val score = coords[14]
+        // ⚠️ 修复：score 在 index 4（不是 14）
+        val score = coords[4]
 
         val faceCount = resultCoords.size / 15
         val multiFaceHint = if (faceCount > 1) {
-            "检测到 $faceCount 张人脸，仅处理最高分 ${"%.2f".format(score)}"
+            "检测到 $faceCount 张人脸，仅处理第一张 ${String.format("%.2f", score)}"
         } else null
 
-        // 活体三分类
+        // 2. 活体三分类（2.7x 扩展裁剪）
         val t2 = System.currentTimeMillis()
-        val left = (rect.left - rect.width() * 0.35f).toInt().coerceIn(0, w - 1)
-        val top = (rect.top - rect.height() * 0.35f).toInt().coerceIn(0, h - 1)
-        val right = (rect.right + rect.width() * 0.35f).toInt().coerceIn(left + 1, w)
-        val bottom = (rect.bottom + rect.height() * 0.35f).toInt().coerceIn(top + 1, h)
+        val cx = (coords[0] + coords[2]) / 2f
+        val cy = (coords[1] + coords[3]) / 2f
+        val boxW = coords[2] - coords[0]
+        val boxH = coords[3] - coords[1]
+        val newW = boxW * 2.7f
+        val newH = boxH * 2.7f
+        val left = (cx - newW / 2).toInt().coerceIn(0, w - 1)
+        val top = (cy - newH / 2).toInt().coerceIn(0, h - 1)
+        val right = (cx + newW / 2).toInt().coerceIn(left + 1, w)
+        val bottom = (cy + newH / 2).toInt().coerceIn(top + 1, h)
 
         val liveBitmap = Bitmap.createBitmap(finalBitmap, left, top, right - left, bottom - top)
         val scaledLive = Bitmap.createScaledBitmap(liveBitmap, 80, 80, true)
 
-        val pixels = IntArray(80 * 80)
-        scaledLive.getPixels(pixels, 0, 80, 0, 0, 80, 80)
-        val bgrBytes = ByteArray(80 * 80 * 3)
-        var idx = 0
-        for (p in pixels) {
-            bgrBytes[idx++] = (p and 0xFF).toByte()
-            bgrBytes[idx++] = ((p shr 8) and 0xFF).toByte()
-            bgrBytes[idx++] = ((p shr 16) and 0xFF).toByte()
-        }
-
-        val ret = checkLiveness3Class(bgrBytes, 80, 80, livenessProbsBuf)
+        val smoothed = realEngine?.runLiveness(scaledLive)
         val liveCost = System.currentTimeMillis() - t2
 
-        if (ret != 0) {
-            Log.w("CameraFragment", "活体三分类失败 ret=$ret")
+        if (smoothed == null) {
+            Log.w("CameraFragment", "活体推理失败")
             requireActivity().runOnUiThread {
                 if (!isAdded) return@runOnUiThread
-                viewModel.postBanner("活体模型未就绪，跳过识别")
+                // 即使活体失败也画框，让用户知道检测到了脸
+                val landmarks = mutableListOf<PointF>()
+                for (i in 0 until 5) {
+                    val px = coords[5 + i * 2]
+                    val py = coords[6 + i * 2]
+                    landmarks.add(mapPointToPreviewView(px, py, w, h))
+                }
+                val faceResult = FaceResult(
+                    bbox = mapRectToPreviewView(rect, w, h),
+                    landmarks = landmarks,
+                    detectScore = score,
+                    livenessScore = 0f,
+                    isLive = false,
+                    matchName = "活体模型未就绪"
+                )
+                overlayView?.updateFaces(listOf(faceResult))
+                viewModel.postBanner("活体模型未就绪")
             }
             return
         }
 
-        val raw = LivenessRawResult.fromProbs(livenessProbsBuf)
-        val smoothed = livenessSmoother.add(raw)
-
-        // 静态照片防伪
+        // 3. 防静态照片
         val currentRect = RectF(coords[0], coords[1], coords[2], coords[3])
         if (lastRect != null) {
             val dx = abs(currentRect.centerX() - lastRect!!.centerX())
             val dy = abs(currentRect.centerY() - lastRect!!.centerY())
             val widthChange = abs(currentRect.width() - lastRect!!.width())
-            if (dx < 10f && dy < 10f && widthChange < 10f) {
-                staticFrameCount++
-            } else {
-                staticFrameCount = 0
-            }
+            if (dx < 10f && dy < 10f && widthChange < 10f) staticFrameCount++
+            else staticFrameCount = 0
         }
         lastRect = currentRect
         val isStaticPhoto = staticFrameCount > 25
 
         val isLive = smoothed.isLive && !isStaticPhoto
 
+        // 4. 对齐 + 识别（仅在活体通过时）
+        val alignedFace = alignFace(finalBitmap, coords)
         var identifyName = "未知 (Unknown)"
         var matchScore = 0f
         var recCost = 0L
-        var alignedFace: Bitmap? = null
 
         if (isLive) {
-            alignedFace = alignFace(finalBitmap, coords)
             val recW = alignedFace.width
             val recH = alignedFace.height
             val recPixels = IntArray(recW * recH)
             alignedFace.getPixels(recPixels, 0, recW, 0, 0, recW, recH)
+
             val recBytes = ByteArray(recW * recH * 3)
             var recIdx = 0
             for (p in recPixels) {
@@ -356,24 +348,34 @@ class CameraFragment : Fragment() {
                 recBytes[recIdx++] = ((p shr 8) and 0xFF).toByte()
                 recBytes[recIdx++] = (p and 0xFF).toByte()
             }
+
             val t3 = System.currentTimeMillis()
-            val extractedFeature = extractFeature(recBytes)
+            val rawFeature = extractFeature(recBytes)
+            val extractedFeature = rawFeature?.let { f ->
+                var norm = 0f
+                for (v in f) norm += v * v
+                norm = sqrt(norm)
+                if (norm < 1e-6f) null
+                else FloatArray(f.size) { f[it] / norm }
+            }
+
             recCost = System.currentTimeMillis() - t3
+            Log.d("CameraFragment", "extractFeature 返回: ${extractedFeature?.size ?: "null"}")
 
             if (extractedFeature != null) {
-                // ★ 更新给 RegisterFragment 用
                 currentFrameFeature = extractedFeature
 
                 var bestMatchName: String? = null
                 var bestScore = 0f
                 for ((name, savedFeature) in FaceRepository.registeredFaces) {
                     val similarity = cosineSimilarity(extractedFeature, savedFeature)
+                    Log.d("FaceMatch", "$identifyName vs $name → sim=$similarity")   // 加这行
                     if (similarity > bestScore) {
                         bestScore = similarity
                         bestMatchName = name
                     }
                 }
-                if (bestScore > 0.6f) {
+                if (bestScore >  0.45f) {
                     identifyName = bestMatchName ?: "未知"
                     matchScore = bestScore
                 }
@@ -383,6 +385,7 @@ class CameraFragment : Fragment() {
         val totalCost = System.currentTimeMillis() - startTime
         MetricsManager.update(detectCost, liveCost, recCost, totalCost)
 
+        // 5. UI 更新（主线程）
         requireActivity().runOnUiThread {
             if (!isAdded || view == null) return@runOnUiThread
 
@@ -392,20 +395,57 @@ class CameraFragment : Fragment() {
                 if (multiFaceHint != null) append(multiFaceHint)
                 if (!isLive) {
                     if (isNotEmpty()) append(" | ")
-                    val type = when (smoothed.attackType) {
-                        LivenessClass.PRINT -> "打印"
-                        LivenessClass.REPLAY -> "屏幕重放"
-                        else -> "攻击"
+                    if (isStaticPhoto) {
+                        append("检测到静态照片")
+                    } else {
+                        val type = when (smoothed.attackType) {
+                            LivenessClass.PRINT -> "打印"
+                            LivenessClass.REPLAY -> "屏幕重放"
+                            else -> "攻击"
+                        }
+                        append("活体不通过：$type 风险 ${String.format("%.2f", smoothed.attackRisk)}")
                     }
-                    append("活体不通过：$type 风险 ${"%.2f".format(smoothed.attackRisk)}")
                 }
             }.ifEmpty { null }
             viewModel.postBanner(banner)
 
             try {
                 ivAlignedFace?.setImageBitmap(alignedFace)
+
+                // ★★★ 画检测框 — 关键修复 ★★★
+                val landmarks = mutableListOf<PointF>()
+                for (i in 0 until 5) {
+                    val px = coords[5 + i * 2]
+                    val py = coords[6 + i * 2]
+                    landmarks.add(mapPointToPreviewView(px, py, w, h))
+                }
+
+                val statusText = when {
+                    isStaticPhoto -> "检测到静态照片!"
+                    !isLive -> {
+                        val type = when (smoothed.attackType) {
+                            LivenessClass.PRINT -> "打印"
+                            LivenessClass.REPLAY -> "屏幕重放"
+                            else -> "攻击"
+                        }
+                        "攻击 ($type)"
+                    }
+                    identifyName != "未知 (Unknown)" ->
+                        "$identifyName (${String.format("%.2f", matchScore)})"
+                    else -> "真人, 未注册"
+                }
+
+                val faceResult = FaceResult(
+                    bbox = mapRectToPreviewView(rect, w, h),
+                    landmarks = landmarks,
+                    detectScore = score,
+                    livenessScore = smoothed.liveProb,
+                    isLive = isLive,
+                    matchName = statusText
+                )
+                overlayView?.updateFaces(listOf(faceResult))
             } catch (e: Exception) {
-                Log.e("CameraFragment", "UI 更新异常", e)
+                Log.e("CameraFragment", "UI 渲染异常", e)
             }
         }
     }
@@ -435,24 +475,126 @@ class CameraFragment : Fragment() {
         }
     }
 
-    private fun alignFace(source: Bitmap, coords: FloatArray): Bitmap {
-        // 保留你现有实现（这里给占位，不影响编译）
-        return source
+    private fun cosineSimilarity(f1: FloatArray, f2: FloatArray): Float {
+        var dotProduct = 0.0f
+        var norm1 = 0.0f
+        var norm2 = 0.0f
+        for (i in f1.indices) {
+            dotProduct += f1[i] * f2[i]
+            norm1 += f1[i] * f1[i]
+            norm2 += f2[i] * f2[i]
+        }
+        return if (norm1 == 0.0f || norm2 == 0.0f) 0.0f
+        else (dotProduct / (sqrt(norm1) * sqrt(norm2)))
     }
 
-    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
-        var dot = 0f; var na = 0f; var nb = 0f
-        for (i in a.indices) {
-            dot += a[i] * b[i]
-            na += a[i] * a[i]
-            nb += b[i] * b[i]
+    private fun alignFace(srcBitmap: Bitmap, coords: FloatArray): Bitmap {
+        // 3 点相似变换（左眼、右眼、鼻子）
+        // 原因：Android 的 Matrix.setPolyToPoly 最多支持 4 个点，5 点必抛 IllegalArgumentException
+        // 3 点 = 相似变换（rotation + scale + translation），对 ArcFace 对齐已经足够
+        val src = floatArrayOf(
+            coords[5], coords[6],      // 左眼
+            coords[7], coords[8],      // 右眼
+            coords[9], coords[10]      // 鼻子
+        )
+        val dst = floatArrayOf(
+            38.2946f, 51.6963f,        // 标准模板左眼
+            73.5318f, 51.5014f,        // 标准模板右眼
+            56.0252f, 71.7366f         // 标准模板鼻子
+        )
+        val matrix = Matrix()
+        val ok = matrix.setPolyToPoly(src, 0, dst, 0, 3)
+        if (!ok) {
+            Log.e("Align", "setPolyToPoly 3点失败，走兜底")
+            return cropByBoundingBox(srcBitmap, coords)
         }
-        return dot / (sqrt(na) * sqrt(nb))
+        val alignedBitmap = Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(alignedBitmap)
+        canvas.drawColor(android.graphics.Color.DKGRAY)
+        canvas.drawBitmap(srcBitmap, matrix, android.graphics.Paint())
+        return alignedBitmap
+    }
+
+    private fun cropByBoundingBox(srcBitmap: Bitmap, coords: FloatArray): Bitmap {
+        try {
+            val left = coords[0].coerceIn(0f, srcBitmap.width.toFloat() - 1)
+            val top = coords[1].coerceIn(0f, srcBitmap.height.toFloat() - 1)
+            val right = coords[2].coerceIn(left + 1, srcBitmap.width.toFloat())
+            val bottom = coords[3].coerceIn(top + 1, srcBitmap.height.toFloat())
+            val w = (right - left).toInt()
+            val h = (bottom - top).toInt()
+            val cropped = Bitmap.createBitmap(srcBitmap, left.toInt(), top.toInt(), w, h)
+            return Bitmap.createScaledBitmap(cropped, 112, 112, true)
+        } catch (e: Exception) {
+            return Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888)
+        }
+    }
+
+    private fun mapRectToPreviewView(rect: RectF, imageWidth: Int, imageHeight: Int): RectF {
+        val pv = previewView ?: return rect
+        val viewWidth = pv.width.toFloat()
+        val viewHeight = pv.height.toFloat()
+        if (viewWidth == 0f || viewHeight == 0f) return rect
+        val scale = max(viewWidth / imageWidth, viewHeight / imageHeight)
+        val offsetX = (viewWidth - imageWidth * scale) / 2f
+        val offsetY = (viewHeight - imageHeight * scale) / 2f
+        return RectF(
+            rect.left * scale + offsetX, rect.top * scale + offsetY,
+            rect.right * scale + offsetX, rect.bottom * scale + offsetY
+        )
+    }
+
+    private fun mapPointToPreviewView(x: Float, y: Float, imageWidth: Int, imageHeight: Int): PointF {
+        val pv = previewView ?: return PointF(x, y)
+        val viewWidth = pv.width.toFloat()
+        val viewHeight = pv.height.toFloat()
+        if (viewWidth == 0f || viewHeight == 0f) return PointF(x, y)
+        val scale = max(viewWidth / imageWidth, viewHeight / imageHeight)
+        val offsetX = (viewWidth - imageWidth * scale) / 2f
+        val offsetY = (viewHeight - imageHeight * scale) / 2f
+        return PointF(x * scale + offsetX, y * scale + offsetY)
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
+        try {
+            ProcessCameraProvider.getInstance(requireContext()).get().unbindAll()
+        } catch (e: Exception) {
+            Log.e("CameraFragment", "解绑相机失败", e)
+        }
+        previewView = null
+        overlayView = null
+        ivAlignedFace = null
+        tvLiveness = null
+        tvBanner = null
+
         cameraExecutor.shutdown()
         inferenceExecutor.shutdown()
+        realEngine?.release()
+    }
+
+    companion object {
+        init { System.loadLibrary("native-lib") }
+
+        @Volatile
+        var currentFrameFeature: FloatArray? = null
+
+        @Volatile
+        private var preferredInferenceThreads: Int = 1
+
+        @Volatile
+        private var preferredMaxInFlight: Int = 2
+
+        @JvmStatic
+        fun setInferenceThreads(n: Int) { preferredInferenceThreads = n.coerceIn(1, 4) }
+
+        @JvmStatic
+        fun setMaxInFlight(n: Int) { preferredMaxInFlight = n.coerceIn(1, 8) }
+
+        @JvmStatic
+        fun getPreferredInferenceThreads(): Int = preferredInferenceThreads
+
+        @JvmStatic
+        fun getPreferredMaxInFlight(): Int = preferredMaxInFlight
     }
 }

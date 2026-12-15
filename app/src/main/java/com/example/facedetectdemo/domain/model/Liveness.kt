@@ -15,7 +15,9 @@ data class LivenessRawResult(
         }
 
     companion object {
-        fun fromProbs(p: FloatArray) = LivenessRawResult(p[0], p[1], p[2])
+        // MiniFASNetV2 实际输出顺序：[print, replay, live]
+        // 所以 live=p[2], print=p[0], replay=p[1]
+        fun fromProbs(p: FloatArray) = LivenessRawResult(p[2], p[0], p[1])
     }
 }
 

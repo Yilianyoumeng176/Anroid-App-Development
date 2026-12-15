@@ -9,8 +9,10 @@ data class SystemMetrics(
     val cameraThreadName: String = "",
     val inferenceThreadName: String = "",
     val mainPid: Int = 0,
-    // === 新增 ===
-    val semaphoreAvailable: Int = 0, // 剩余许可证
-    val inFlightTasks: Int = 0,      // 正在排队的任务数
-    val droppedFrames: Long = 0L     // 累计丢帧数
+    val semaphoreAvailable: Int = 0,
+    val inFlightTasks: Int = 0,
+    val droppedFrames: Long = 0L,
+    val timeoutFrames: Long = 0L,
+    val inferenceThreads: Int = 1,
+    val maxInFlight: Int = 2
 )

@@ -14,6 +14,7 @@ add_library(native-lib SHARED
         scrfd.cpp        # <--- 加上这一行
         liveness.cpp
         facerec.cpp
+        jni_liveness.cpp
 )
 
 # 4. 链接库

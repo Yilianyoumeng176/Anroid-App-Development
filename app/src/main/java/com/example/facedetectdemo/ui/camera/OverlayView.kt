@@ -51,7 +51,7 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
             }
 
             // 3. 画文字
-            val statusText = if (!face.isLive) "SPOOF" else face.matchName ?: "Unknown"
+            val statusText = face.matchName ?: if (face.isLive) "真人" else "攻击"
             canvas.drawText(statusText, face.bbox.left, face.bbox.top - 10f, textPaint)
         }
     }

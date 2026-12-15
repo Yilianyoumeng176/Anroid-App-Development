@@ -11,19 +11,29 @@ object MetricsManager {
     private var lastUpdateTime = 0L
     private var frameCount = 0
 
-    // 信号量状态（由 CameraFragment 实时更新）
     private var currentSemaphoreAvailable = 0
     private var currentInFlightTasks = 0
     private var totalDroppedFrames = 0L
+    private var totalTimeoutFrames = 0L
 
     fun updateSemaphoreState(available: Int, inFlight: Int) {
         currentSemaphoreAvailable = available
         currentInFlightTasks = inFlight
-        // 这里不立刻更新 UI，等待 AI 处理完一起更新，节省性能
     }
 
     fun addDroppedFrame() {
         totalDroppedFrames++
+    }
+
+    fun addTimeoutFrame() {
+        totalTimeoutFrames++
+    }
+
+    fun updateThreadConfig(threads: Int, maxInFlight: Int) {
+        _metrics.value = _metrics.value.copy(
+            inferenceThreads = threads,
+            maxInFlight = maxInFlight
+        )
     }
 
     fun update(detectMs: Long, livenessMs: Long, recognizeMs: Long, totalMs: Long) {
@@ -40,11 +50,14 @@ object MetricsManager {
                 totalMs = totalMs,
                 fps = fps,
                 mainPid = android.os.Process.myPid(),
-                cameraThreadName = Thread.currentThread().name,
-                inferenceThreadName = "InferenceThread",
+                cameraThreadName = "CameraThread",
+                inferenceThreadName = "InferenceThread-${RuntimeConfig.inferenceThreads}",
                 semaphoreAvailable = currentSemaphoreAvailable,
                 inFlightTasks = currentInFlightTasks,
-                droppedFrames = totalDroppedFrames
+                droppedFrames = totalDroppedFrames,
+                timeoutFrames = totalTimeoutFrames,
+                inferenceThreads = RuntimeConfig.inferenceThreads,
+                maxInFlight = RuntimeConfig.maxInFlight
             )
 
             frameCount = 0

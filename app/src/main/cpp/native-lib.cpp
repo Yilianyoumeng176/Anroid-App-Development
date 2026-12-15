@@ -32,24 +32,6 @@ Java_com_example_facedetectdemo_ui_camera_CameraFragment_detectFace(
     return outArray;
 }
 
-// ===== 活体模型 =====
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_example_facedetectdemo_ui_camera_CameraFragment_initLiveness(
-        JNIEnv* env, jobject, jobject assetManager) {
-    if (liveness == nullptr) liveness = new Liveness();
-    AAssetManager* mgr = AAssetManager_fromJava(env, assetManager);
-    return liveness->load(mgr, "live.param", "live.bin");
-}
-
-extern "C" JNIEXPORT jfloat JNICALL
-Java_com_example_facedetectdemo_ui_camera_CameraFragment_checkLiveness(
-        JNIEnv* env, jobject, jbyteArray imageData, jint width, jint height) {
-    if (liveness == nullptr) return 0.0f;
-    jbyte* bufferPtr = env->GetByteArrayElements(imageData, nullptr);
-    float score = liveness->detect((unsigned char*)bufferPtr, width, height);
-    env->ReleaseByteArrayElements(imageData, bufferPtr, JNI_ABORT);
-    return score;
-}
 
 // ===== 识别模型 =====
 extern "C" JNIEXPORT jboolean JNICALL

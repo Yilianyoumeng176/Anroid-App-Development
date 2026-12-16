@@ -73,3 +73,41 @@ Java_com_example_facedetectdemo_ui_camera_CameraFragment_extractFeature(
     env->SetFloatArrayRegion(outArray, 0, feature.size(), feature.data());
     return outArray;
 }
+
+// ===== InferenceService 用的 JNI wrapper =====
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_facedetectdemo_ipc_InferenceService_nativeInitModel(
+        JNIEnv* env, jobject, jobject assetManager) {
+    return Java_com_example_facedetectdemo_ui_camera_CameraFragment_initModel(env, nullptr, assetManager);
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_example_facedetectdemo_ipc_InferenceService_nativeDetectFace(
+        JNIEnv* env, jobject, jbyteArray imageData, jint width, jint height) {
+    return Java_com_example_facedetectdemo_ui_camera_CameraFragment_detectFace(env, nullptr, imageData, width, height);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_facedetectdemo_ipc_InferenceService_nativeInitFaceRec(
+        JNIEnv* env, jobject, jobject assetManager) {
+    return Java_com_example_facedetectdemo_ui_camera_CameraFragment_initFaceRec(env, nullptr, assetManager);
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_example_facedetectdemo_ipc_InferenceService_nativeExtractFeature(
+        JNIEnv* env, jobject, jbyteArray imageData) {
+    return Java_com_example_facedetectdemo_ui_camera_CameraFragment_extractFeature(env, nullptr, imageData);
+}
+
+// ===== InferenceService 用的 JNI wrapper（活体）=====
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_facedetectdemo_ipc_InferenceService_nativeInitLiveness(
+        JNIEnv* env, jobject, jobject assetManager) {
+    return Java_com_example_facedetectdemo_ui_camera_CameraFragment_initLiveness(env, nullptr, assetManager);
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_example_facedetectdemo_ipc_InferenceService_nativeCheckLiveness(
+        JNIEnv* env, jobject, jbyteArray imageData, jint width, jint height) {
+    return Java_com_example_facedetectdemo_ui_camera_CameraFragment_checkLiveness(env, nullptr, imageData, width, height);
+}

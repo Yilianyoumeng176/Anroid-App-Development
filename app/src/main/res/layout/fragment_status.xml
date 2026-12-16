@@ -240,5 +240,21 @@
             android:textStyle="bold"
             tools:text="单帧总耗时: 65 ms" />
 
+        <TextView
+            android:id="@+id/tvIpcInfo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="8dp"
+            android:fontFamily="monospace"
+            android:textSize="12sp"
+            android:text="IPC: --" />
+
+        <Button
+            android:id="@+id/btnToggleDualProcess"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:text="切换单/双进程（重启 App 生效）" />
+
     </LinearLayout>
 </ScrollView>

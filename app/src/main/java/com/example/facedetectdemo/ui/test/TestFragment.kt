@@ -17,6 +17,8 @@ import com.example.facedetectdemo.data.local.MetricsManager
 import com.example.facedetectdemo.data.local.RuntimeConfig
 import com.example.facedetectdemo.ui.camera.CameraFragment
 import kotlinx.coroutines.launch
+import com.example.facedetectdemo.AppPreferences
+import android.util.Log
 
 class TestFragment : Fragment() {
 
@@ -53,10 +55,16 @@ class TestFragment : Fragment() {
             Toast.makeText(context, "已恢复正常推理", Toast.LENGTH_SHORT).show()
         }
         view.findViewById<Button>(R.id.btnSwitchProcessMode).setOnClickListener {
-            val prefs = requireContext().getSharedPreferences("app_config", Context.MODE_PRIVATE)
-            val current = prefs.getBoolean("use_dual_process", true)
-            prefs.edit().putBoolean("use_dual_process", !current).apply()
-            Toast.makeText(context, "已切换模式，请重启 App 或重开页面生效", Toast.LENGTH_LONG).show()
+            val current = AppPreferences.isDualProcessEnabled(requireContext())
+            val newVal = !current
+            AppPreferences.setDualProcessEnabled(requireContext(), newVal)
+            val prefs = requireContext().getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+            Log.i("TestFragment", "write dual_process_enabled=$newVal all=${prefs.all}")
+            Toast.makeText(
+                context,
+                "已切换为${if (newVal) "双进程" else "单进程"}，请完全退出并重启 App",
+                Toast.LENGTH_LONG
+            ).show()
         }
 
         // 线程

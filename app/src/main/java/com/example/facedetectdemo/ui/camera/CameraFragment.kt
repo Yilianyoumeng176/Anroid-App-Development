@@ -32,6 +32,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
+import com.example.facedetectdemo.AppPreferences
 import com.example.facedetectdemo.R
 import com.example.facedetectdemo.data.FaceRepository
 import com.example.facedetectdemo.data.local.MetricsManager
@@ -134,6 +135,7 @@ class CameraFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        Log.i(TAG, "onViewCreated dualProcessMode=$dualProcessMode")
         super.onViewCreated(view, savedInstanceState)
         activeInstance = this
 
@@ -165,9 +167,10 @@ class CameraFragment : Fragment() {
     }
 
     private fun isDualProcess(): Boolean {
-        val prefs = requireContext().getSharedPreferences("app_config", Context.MODE_PRIVATE)
-        // 默认双进程，按你的状态页切换按钮实际使用的 key 修改这里
-        return prefs.getBoolean("use_dual_process", true)
+        val dual = AppPreferences.isDualProcessEnabled(requireContext())
+        val prefs = requireContext().getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        Log.i(TAG, "isDualProcess=$dual all=${prefs.all}")
+        return dual
     }
 
     private fun initSingleProcess() {

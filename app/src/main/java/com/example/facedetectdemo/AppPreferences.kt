@@ -8,10 +8,10 @@ object AppPreferences {
 
     fun isDualProcessEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-            .getBoolean(KEY_DUAL_PROCESS, false)
+            .getBoolean(KEY_DUAL_PROCESS, true)
 
     fun setDualProcessEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_DUAL_PROCESS, enabled).apply()
+            .edit().putBoolean(KEY_DUAL_PROCESS, enabled).commit()
     }
 }

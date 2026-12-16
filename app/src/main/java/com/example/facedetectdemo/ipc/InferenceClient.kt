@@ -7,98 +7,273 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SharedMemory
+import android.os.SystemClock
 import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 @SuppressLint("NewApi")
 class InferenceClient(
-    private val context: Context,
+    context: Context,
     private val onResult: (InferenceResultData) -> Unit,
     private val onError: (requestId: Int, msg: String) -> Unit,
     private val onConnectionChanged: (connected: Boolean, inferencePid: Int) -> Unit
 ) {
 
-    private var service: IInferenceService? = null
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val requestIdGen = AtomicInteger(0)
-    private val pendingStartMs = mutableMapOf<Int, Long>()
+    private val pending = ConcurrentHashMap<Int, PendingRequest>()
 
-    @Volatile var ipcTotalCount = 0
-    @Volatile var ipcTotalLatencyMs = 0L
-    @Volatile var inferencePid = 0
-    @Volatile var isConnected = false
+    @Volatile
+    private var service: IInferenceService? = null
 
-    private fun saveStats(connected: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_CONNECTED, connected)
-            .putInt(KEY_PID, inferencePid)
-            .putInt(KEY_COUNT, ipcTotalCount)
-            .putLong(KEY_AVG_LATENCY, if (ipcTotalCount > 0) ipcTotalLatencyMs / ipcTotalCount else 0L)
-            .apply()
+    @Volatile
+    private var serviceBinder: IBinder? = null
+
+    @Volatile
+    var isConnected = false
+        private set
+
+    @Volatile
+    var inferencePid = 0
+        private set
+
+    @Volatile
+    var ipcTotalCount = 0
+        private set
+
+    @Volatile
+    var ipcTotalLatencyMs = 0L
+        private set
+
+    @Volatile
+    var e2eTotalLatencyMs = 0L
+        private set
+
+    @Volatile
+    var reconnectCount = 0
+        private set
+
+    private val isBinding = AtomicBoolean(false)
+    private val shouldReconnect = AtomicBoolean(true)
+
+    private var deathRecipient: IBinder.DeathRecipient? = null
+    private val statsLock = Any()
+    private var lastSaveMs = 0L
+
+    private val shmPool = ArrayDeque<SharedMemory>()
+    private val shmLock = Any()
+
+    private val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "IpcWatchdog")
     }
+
+    private data class PendingRequest(
+        val startMs: Long,
+        val shm: SharedMemory,
+        val binderCallMs: Long
+    )
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            Log.i(TAG, "onServiceConnected")
+            isBinding.set(false)
+            if (binder == null) {
+                Log.e(TAG, "onServiceConnected binder is null")
+                return
+            }
+
+            Log.i(TAG, "onServiceConnected pid=${android.os.Process.myPid()}")
             val svc = IInferenceService.Stub.asInterface(binder)
             service = svc
+            serviceBinder = binder
             isConnected = true
-            saveStats(true)
-            onConnectionChanged(true, inferencePid)
+
+            val recipient = IBinder.DeathRecipient {
+                Log.w(TAG, "inference service died via linkToDeath")
+                handleServiceDied("linkToDeath")
+            }
+            deathRecipient = recipient
 
             try {
-                binder?.linkToDeath({
-                    Log.w(TAG, "inference service died")
-                    handleServiceDied()
-                }, 0)
+                binder.linkToDeath(recipient, 0)
             } catch (e: Exception) {
                 Log.e(TAG, "linkToDeath failed", e)
+            }
+
+            saveStats(true)
+            mainHandler.post {
+                onConnectionChanged(true, inferencePid)
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             Log.w(TAG, "onServiceDisconnected")
-            handleServiceDied()
+            handleServiceDied("onServiceDisconnected")
         }
     }
 
-    private fun handleServiceDied() {
-        service = null
-        isConnected = false
-        inferencePid = 0
-        saveStats(false)
-        onConnectionChanged(false, 0)
-        android.os.Handler(context.mainLooper).postDelayed({
-            if (!isConnected) {
-                Log.i(TAG, "attempting reconnect...")
-                bind()
+    init {
+        watchdog.scheduleAtFixedRate({
+            timeoutPendingRequests()
+        }, 1000, 500, TimeUnit.MILLISECONDS)
+    }
+
+    private fun obtainShm(size: Int): SharedMemory {
+        synchronized(shmLock) {
+            while (shmPool.isNotEmpty()) {
+                val s = shmPool.removeFirst()
+                if (s.size >= size) return s
+                try { s.close() } catch (_: Exception) {}
             }
-        }, 1000)
+        }
+        return SharedMemory.create("frame_${System.nanoTime()}", size)
+    }
+
+    private fun recycleShm(shm: SharedMemory) {
+        synchronized(shmLock) {
+            if (shmPool.size < 2) {
+                shmPool.addLast(shm)
+            } else {
+                try { shm.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun closeShm(shm: SharedMemory) {
+        try { shm.close() } catch (_: Exception) {}
+    }
+
+    private fun timeoutPendingRequests() {
+        val now = SystemClock.elapsedRealtime()
+        val timeoutMs = 3000L
+        val entries = pending.entries.toList()
+        for ((reqId, req) in entries) {
+            if (now - req.startMs > timeoutMs) {
+                if (pending.remove(reqId, req)) {
+                    closeShm(req.shm)
+                    Log.e(TAG, "IPC request timeout req=$reqId after ${now - req.startMs}ms")
+                    mainHandler.post {
+                        onError(reqId, "IPC request timeout")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleServiceDied(reason: String) {
+        val wasConnected = isConnected
+        isConnected = false
+        service = null
+        serviceBinder = null
+        inferencePid = 0
+
+        val entries = pending.entries.toList()
+        pending.clear()
+        for ((reqId, req) in entries) {
+            closeShm(req.shm)
+            mainHandler.post {
+                onError(reqId, "inference service died: $reason")
+            }
+        }
+
+        saveStats(false)
+        mainHandler.post {
+            onConnectionChanged(false, 0)
+        }
+
+        if (wasConnected) {
+            reconnectCount++
+        }
+
+        if (shouldReconnect.get()) {
+            mainHandler.postDelayed({
+                if (!isConnected && shouldReconnect.get()) {
+                    Log.i(TAG, "attempting reconnect... reason=$reason")
+                    bind()
+                }
+            }, 1000)
+        }
     }
 
     fun bind() {
         if (isConnected) return
-        val intent = Intent(context, InferenceService::class.java)
-        context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        if (!isBinding.compareAndSet(false, true)) {
+            Log.d(TAG, "bind already in progress")
+            return
+        }
+
+        shouldReconnect.set(true)
+        val intent = Intent(appContext, InferenceService::class.java)
+        try {
+            val ok = appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+            Log.i(TAG, "bindService result=$ok")
+            if (!ok) {
+                isBinding.set(false)
+            }
+        } catch (e: Exception) {
+            isBinding.set(false)
+            Log.e(TAG, "bindService failed", e)
+        }
     }
 
     fun unbind() {
-        if (isConnected) {
+        shouldReconnect.set(false)
+        isBinding.set(false)
+
+        val binder = serviceBinder
+        val recipient = deathRecipient
+        if (binder != null && recipient != null) {
             try {
-                context.unbindService(connection)
-            } catch (e: Exception) {
-                Log.e(TAG, "unbind failed", e)
-            }
+                binder.unlinkToDeath(recipient, 0)
+            } catch (_: Exception) {}
         }
-        isConnected = false
+
+        val entries = pending.entries.toList()
+        pending.clear()
+        for ((reqId, req) in entries) {
+            closeShm(req.shm)
+            mainHandler.post { onError(reqId, "client unbind") }
+        }
+
+        synchronized(shmLock) {
+            shmPool.forEach { closeShm(it) }
+            shmPool.clear()
+        }
+
+        try {
+            appContext.unbindService(connection)
+        } catch (e: Exception) {
+            Log.e(TAG, "unbind failed", e)
+        }
+
         service = null
+        serviceBinder = null
+        isConnected = false
+        inferencePid = 0
         saveStats(false)
+    }
+
+    fun setThreadPoolSize(size: Int) {
+        val svc = service
+        if (svc == null || !isConnected) return
+        try {
+            svc.setThreadPoolSize(size.coerceIn(1, 8))
+        } catch (e: Exception) {
+            Log.e(TAG, "setThreadPoolSize failed", e)
+        }
     }
 
     fun infer(bitmap: Bitmap) {
         val svc = service
-        if (svc == null) {
+        if (svc == null || !isConnected) {
             onError(-1, "service not connected")
             return
         }
@@ -109,14 +284,16 @@ class InferenceClient(
         }
 
         val requestId = requestIdGen.incrementAndGet()
-        pendingStartMs[requestId] = System.currentTimeMillis()
+        var shm: SharedMemory? = null
 
         try {
-            // 创建 SharedMemory（Parcelable 跨进程传）
-            val shm = SharedMemory.create("frame_$requestId", bitmap.byteCount)
+            shm = obtainShm(bitmap.byteCount)
             val buffer = shm.mapReadWrite()
+            buffer.rewind()
             bitmap.copyPixelsToBuffer(buffer)
             buffer.rewind()
+
+            val finalShm = shm
 
             val cb = object : IInferenceCallback.Stub() {
                 override fun onResult(
@@ -133,47 +310,119 @@ class InferenceClient(
                     totalMs: Long,
                     pid: Int
                 ) {
-                    // 回调到达时关闭主进程 shm（Binder 已 dup，服务端有独立 fd）
-                    try { shm.close() } catch (_: Exception) {}
+                    val pendingReq = pending.remove(reqId)
+                    if (pendingReq == null) {
+                        closeShm(finalShm)
+                        Log.w(TAG, "ignore stale callback req=$reqId")
+                        return
+                    }
 
-                    val startMs = pendingStartMs.remove(reqId) ?: System.currentTimeMillis()
-                    val ipcLatency = System.currentTimeMillis() - startMs
-                    ipcTotalCount++
-                    ipcTotalLatencyMs += ipcLatency
+                    recycleShm(pendingReq.shm)
+
+                    val now = SystemClock.elapsedRealtime()
+                    val e2eMs = (now - pendingReq.startMs).coerceAtLeast(0)
+                    val binderCallMs = pendingReq.binderCallMs
+
+                    synchronized(statsLock) {
+                        ipcTotalCount++
+                        ipcTotalLatencyMs += binderCallMs
+                        e2eTotalLatencyMs += e2eMs
+                    }
+
                     inferencePid = pid
-                    saveStats(true)
+                    saveStatsThrottled(true)
 
-                    onResult(
-                        InferenceResultData(
-                            faceCoords = faceCoords ?: FloatArray(0),
-                            faceCount = faceCount,
-                            liveProb = liveProb,
-                            printProb = printProb,
-                            replayProb = replayProb,
-                            extractedFeature = extractedFeature ?: FloatArray(0),
-                            detectMs = detectMs,
-                            liveMs = liveMs,
-                            recMs = recMs,
-                            totalMs = totalMs,
-                            ipcLatencyMs = ipcLatency,
-                            inferencePid = pid
+                    mainHandler.post {
+                        onResult(
+                            InferenceResultData(
+                                faceCoords = faceCoords ?: FloatArray(0),
+                                faceCount = faceCount,
+                                liveProb = liveProb,
+                                printProb = printProb,
+                                replayProb = replayProb,
+                                extractedFeature = extractedFeature ?: FloatArray(0),
+                                detectMs = detectMs,
+                                liveMs = liveMs,
+                                recMs = recMs,
+                                totalMs = totalMs,
+                                ipcLatencyMs = binderCallMs,
+                                e2eLatencyMs = e2eMs,
+                                inferencePid = pid
+                            )
                         )
-                    )
+                    }
                 }
 
                 override fun onError(reqId: Int, message: String?) {
-                    try { shm.close() } catch (_: Exception) {}
-                    pendingStartMs.remove(reqId)
-                    onError(reqId, message ?: "unknown")
+                    val pendingReq = pending.remove(reqId)
+                    if (pendingReq != null) {
+                        closeShm(pendingReq.shm)
+                    } else {
+                        closeShm(finalShm)
+                    }
+
+                    mainHandler.post {
+                        onError(reqId, message ?: "unknown")
+                    }
                 }
             }
 
-            // 直接传 SharedMemory 对象（Binder 会自动 dup fd）
-            svc.infer(shm, bitmap.width, bitmap.height, requestId, cb)
+            val binderStart = SystemClock.elapsedRealtime()
+            val placeholder = PendingRequest(startMs = binderStart, shm = finalShm, binderCallMs = 0L)
+            pending[requestId] = placeholder
+
+            svc.infer(finalShm, bitmap.width, bitmap.height, requestId, cb)
+
+            val binderCallMs = SystemClock.elapsedRealtime() - binderStart
+            val old = pending[requestId]
+            if (old != null) {
+                pending[requestId] = old.copy(binderCallMs = binderCallMs)
+            }
+
         } catch (e: Exception) {
             Log.e(TAG, "infer failed", e)
-            pendingStartMs.remove(requestId)
-            onError(requestId, e.message ?: "infer exception")
+            val pendingReq = pending.remove(requestId)
+            if (pendingReq != null) closeShm(pendingReq.shm) else shm?.let { closeShm(it) }
+            mainHandler.post {
+                onError(requestId, e.message ?: "infer exception")
+            }
+        }
+    }
+
+    private fun saveStatsThrottled(connected: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (connected && now - lastSaveMs < 1000L) return
+        lastSaveMs = now
+        saveStats(connected)
+    }
+
+    private fun saveStats(connected: Boolean) {
+        val avgIpc: Long
+        val avgE2e: Long
+        synchronized(statsLock) {
+            avgIpc = if (ipcTotalCount > 0) ipcTotalLatencyMs / ipcTotalCount else 0L
+            avgE2e = if (ipcTotalCount > 0) e2eTotalLatencyMs / ipcTotalCount else 0L
+        }
+
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_CONNECTED, connected)
+            .putInt(KEY_PID, inferencePid)
+            .putInt(KEY_COUNT, ipcTotalCount)
+            .putLong(KEY_AVG_LATENCY, avgIpc)
+            .putLong(KEY_AVG_E2E, avgE2e)
+            .putInt(KEY_RECONNECT, reconnectCount)
+            .apply()
+    }
+
+    fun getAvgIpcLatencyMs(): Long {
+        synchronized(statsLock) {
+            return if (ipcTotalCount > 0) ipcTotalLatencyMs / ipcTotalCount else 0L
+        }
+    }
+
+    fun getAvgE2eLatencyMs(): Long {
+        synchronized(statsLock) {
+            return if (ipcTotalCount > 0) e2eTotalLatencyMs / ipcTotalCount else 0L
         }
     }
 
@@ -189,6 +438,7 @@ class InferenceClient(
         val recMs: Long,
         val totalMs: Long,
         val ipcLatencyMs: Long = 0,
+        val e2eLatencyMs: Long = 0,
         val inferencePid: Int = 0
     )
 
@@ -199,5 +449,7 @@ class InferenceClient(
         private const val KEY_PID = "inference_pid"
         private const val KEY_COUNT = "ipc_count"
         private const val KEY_AVG_LATENCY = "ipc_avg_latency"
+        private const val KEY_AVG_E2E = "ipc_avg_e2e"
+        private const val KEY_RECONNECT = "ipc_reconnect_count"
     }
 }

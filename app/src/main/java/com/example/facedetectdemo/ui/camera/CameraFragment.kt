@@ -1,12 +1,21 @@
 package com.example.facedetectdemo.ui.camera
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
+import android.net.Uri
 import android.os.Bundle
+import android.os.Process
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
@@ -14,6 +23,7 @@ import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -22,36 +32,44 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
-import com.example.facedetectdemo.AppPreferences
 import com.example.facedetectdemo.R
 import com.example.facedetectdemo.data.FaceRepository
 import com.example.facedetectdemo.data.local.MetricsManager
+import com.example.facedetectdemo.data.local.RuntimeConfig
 import com.example.facedetectdemo.domain.model.FaceResult
 import com.example.facedetectdemo.ipc.InferenceClient
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sqrt
 
 class CameraFragment : Fragment() {
-
-    private val TAG = "CameraFragment"
 
     private var previewView: PreviewView? = null
     private var overlayView: OverlayView? = null
     private var ivAlignedFace: ImageView? = null
 
     private lateinit var cameraExecutor: ExecutorService
-    private lateinit var inferenceExecutor: ExecutorService
-    private val maxInFlight = 2
-    private val semaphore = Semaphore(maxInFlight)
+    private var inferenceExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private var ipcSendExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "IpcSendThread")
+    }
 
-    // JNI 声明（单进程使用）
+    private var semaphore = Semaphore(RuntimeConfig.maxInFlight)
+    private val requestCounter = AtomicInteger(0)
+    private val inFlightMap = ConcurrentHashMap<Int, Long>()
+
+    private val watchdogExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "SemaphoreWatchdog")
+    }
+
+    // 单进程 JNI
     external fun initModel(assetManager: android.content.res.AssetManager): Boolean
     external fun detectFace(data: ByteArray, width: Int, height: Int): FloatArray?
     external fun initLiveness(assetManager: android.content.res.AssetManager): Boolean
@@ -60,46 +78,51 @@ class CameraFragment : Fragment() {
     external fun extractFeature(data: ByteArray): FloatArray?
 
     // 双进程
+    private var ipcClient: InferenceClient? = null
     private var dualProcessMode = false
-    private var inferenceClient: InferenceClient? = null
 
-    // 静态照片检测（按时间窗口，单/双进程一致）
-    private data class TimedRect(val ts: Long, val rect: RectF)
-    private val recentRects = ArrayDeque<TimedRect>()
-    private val STATIC_WINDOW_MS = 4000L
-    private val STATIC_DRIFT_RATIO = 0.08f
-    private val STATIC_MIN_FRAMES = 8
+    // 双进程发送时的图像尺寸，用于坐标映射
+    @Volatile
+    private var lastIpcImgW = 0
+    @Volatile
+    private var lastIpcImgH = 0
+    @Volatile
+    private var lastIpcSendMs = 0L
 
-    // 动态假检测（geomStd 仅日志）
-    private val keypointHistory = ArrayDeque<FloatArray>(15)
+    // 最近一帧分析图，用于双进程下右上角对齐图展示
+    @Volatile
+    private var lastAnalysisBitmap: Bitmap? = null
 
-    // 识别稳定性
-    private val recentSimilarities = ArrayDeque<Float>(10)
-    private var confirmedMatchName: String? = null
-    private var confirmedMatchScore = 0f
-    private var matchFrameCount = 0
-    private val MATCH_THRESHOLD = 0.45f
-    private val CONFIRM_FRAMES = 3
-
-    // 活体平滑
-    private val liveScoreHistory = mutableListOf<Float>()
-    private val LIVENESS_THRESHOLD = 0.6f
-
-    // 帧尺寸 & 最近帧（双进程对齐预览用）
-    @Volatile private var lastFrameWidth = 0
-    @Volatile private var lastFrameHeight = 0
-    @Volatile private var latestFrameBitmap: Bitmap? = null
+    // 时序状态
+    private var lastRect: RectF? = null
+    private var staticStartMs = 0L
+    private val liveScoreHistory = ArrayDeque<Float>()
 
     private val standardLandmarks = floatArrayOf(
-        38.2946f, 51.6963f, 73.5318f, 51.5014f,
-        56.0252f, 71.7366f, 41.5493f, 92.3655f, 70.7299f, 92.2041f
+        38.2946f, 51.6963f,
+        73.5318f, 51.5014f,
+        56.0252f, 71.7366f,
+        41.5493f, 92.3655f,
+        70.7299f, 92.2041f
     )
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
-        if (isGranted) startCamera()
-        else Toast.makeText(context, "无相机权限", Toast.LENGTH_SHORT).show()
+        if (isGranted) {
+            startCamera()
+        } else {
+            AlertDialog.Builder(requireContext())
+                .setTitle("权限被拒绝")
+                .setMessage("没有相机权限，无法进行人脸识别。请前往系统设置开启权限。")
+                .setPositiveButton("去设置") { _, _ ->
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    intent.data = Uri.parse("package:" + requireContext().packageName)
+                    startActivity(intent)
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
     }
 
     override fun onCreateView(
@@ -112,35 +135,25 @@ class CameraFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        activeInstance = this
+
         previewView = view.findViewById(R.id.previewView)
         overlayView = view.findViewById(R.id.overlayView)
         ivAlignedFace = view.findViewById(R.id.ivAlignedFace)
 
-        cameraExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "CameraThread") }
-        inferenceExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "InferenceThread") }
+        dualProcessMode = isDualProcess()
 
-        dualProcessMode = AppPreferences.isDualProcessEnabled(requireContext())
+        cameraExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "CameraThread")
+        }
 
         if (dualProcessMode) {
-            Log.i(TAG, "双进程模式启用：通过 IPC 调用 :inference 服务")
-            inferenceClient = InferenceClient(
-                context = requireContext().applicationContext,
-                onResult = { result -> handleRemoteInferenceResult(result) },
-                onError = { reqId, msg -> Log.e(TAG, "IPC error reqId=$reqId msg=$msg") },
-                onConnectionChanged = { connected, pid ->
-                    Log.i(TAG, "IPC 连接: connected=$connected pid=$pid")
-                }
-            )
-            inferenceClient?.bind()
+            initDualProcess()
         } else {
-            Log.i(TAG, "单进程模式")
-            val detSuccess = initModel(requireContext().assets)
-            Log.d(TAG, "检测模型加载: ${if (detSuccess) "成功" else "失败"}")
-            val liveSuccess = initLiveness(requireContext().assets)
-            Log.d(TAG, "活体模型加载: ${if (liveSuccess) "成功" else "失败"}")
-            val recSuccess = initFaceRec(requireContext().assets)
-            Log.d(TAG, "特征识别模型加载: ${if (recSuccess) "成功" else "失败"}")
+            initSingleProcess()
         }
+
+        startWatchdog()
 
         if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
@@ -151,28 +164,85 @@ class CameraFragment : Fragment() {
         }
     }
 
-    /**
-     * 安全把 ImageProxy(RGBA_8888) 转 Bitmap：
-     * 处理 rowStride > width * pixelStride 时的行 padding，避免花屏/斜纹。
-     */
-    private fun imageProxyToBitmapSafe(imageProxy: ImageProxy): Bitmap {
-        val plane = imageProxy.planes[0]
-        val buffer = plane.buffer
-        buffer.rewind()
+    private fun isDualProcess(): Boolean {
+        val prefs = requireContext().getSharedPreferences("app_config", Context.MODE_PRIVATE)
+        // 默认双进程，按你的状态页切换按钮实际使用的 key 修改这里
+        return prefs.getBoolean("use_dual_process", true)
+    }
 
-        val pixelStride = plane.pixelStride
-        val rowStride = plane.rowStride
-        val rowPadding = rowStride - pixelStride * imageProxy.width
+    private fun initSingleProcess() {
+        dualProcessMode = false
+        val detOk = initModel(requireContext().assets)
+        val liveOk = initLiveness(requireContext().assets)
+        val recOk = initFaceRec(requireContext().assets)
+        Log.i(TAG, "单进程模型加载 det=$detOk live=$liveOk rec=$recOk")
 
-        val bmpWidth = imageProxy.width + rowPadding / pixelStride
-        val raw = Bitmap.createBitmap(bmpWidth, imageProxy.height, Bitmap.Config.ARGB_8888)
-        raw.copyPixelsFromBuffer(buffer)
-
-        return if (rowPadding == 0) {
-            raw
-        } else {
-            Bitmap.createBitmap(raw, 0, 0, imageProxy.width, imageProxy.height)
+        if (!detOk || !liveOk || !recOk) {
+            Toast.makeText(context, "AI模型加载失败，请检查 assets", Toast.LENGTH_LONG).show()
+            return
         }
+
+        inferenceExecutor = Executors.newFixedThreadPool(RuntimeConfig.inferenceThreads) { r ->
+            Thread(r, "InferenceThread-${RuntimeConfig.inferenceThreads}")
+        }
+        semaphore = Semaphore(RuntimeConfig.maxInFlight)
+
+        MetricsManager.updateThreadConfig(
+            RuntimeConfig.inferenceThreads,
+            RuntimeConfig.maxInFlight
+        )
+        MetricsManager.updateSemaphoreState(RuntimeConfig.maxInFlight, 0)
+    }
+
+    private fun initDualProcess() {
+        dualProcessMode = true
+
+        ipcClient = InferenceClient(
+            context = requireContext(),
+            onResult = { result -> handleIpcResult(result) },
+            onError = { _, msg ->
+                Log.e(TAG, "IPC error: $msg")
+                // 每个 tryAcquire 对应一次 onResult / onError，这里释放一次
+                semaphore.release()
+                MetricsManager.updateSemaphoreState(
+                    semaphore.availablePermits(),
+                    RuntimeConfig.maxInFlight - semaphore.availablePermits()
+                )
+            },
+            onConnectionChanged = { connected, pid ->
+                Log.i(TAG, "IPC connected=$connected inferencePid=$pid")
+            }
+        )
+        activeClient = ipcClient
+        ipcClient?.setThreadPoolSize(RuntimeConfig.inferenceThreads)
+        ipcClient?.bind()
+
+        MetricsManager.updateThreadConfig(
+            RuntimeConfig.inferenceThreads,
+            RuntimeConfig.maxInFlight
+        )
+        MetricsManager.updateSemaphoreState(RuntimeConfig.maxInFlight, 0)
+    }
+
+    private fun startWatchdog() {
+        watchdogExecutor.scheduleAtFixedRate({
+            val now = SystemClock.elapsedRealtime()
+            val iterator = inFlightMap.entries.iterator()
+            while (iterator.hasNext()) {
+                val e = iterator.next()
+                if (now - e.value > 3000L) {
+                    if (inFlightMap.remove(e.key, e.value)) {
+                        semaphore.release()
+                        MetricsManager.addTimeoutFrame()
+                        MetricsManager.updateSemaphoreState(
+                            semaphore.availablePermits(),
+                            RuntimeConfig.maxInFlight - semaphore.availablePermits()
+                        )
+                        Log.e(TAG, "推理任务超时释放信号量 req=${e.key}")
+                    }
+                }
+            }
+        }, 500, 500, TimeUnit.MILLISECONDS)
     }
 
     private fun startCamera() {
@@ -190,60 +260,7 @@ class CameraFragment : Fragment() {
                 .build()
                 .also {
                     it.setAnalyzer(cameraExecutor) { imageProxy ->
-                        if (semaphore.tryAcquire()) {
-                            MetricsManager.updateSemaphoreState(
-                                semaphore.availablePermits(),
-                                maxInFlight - semaphore.availablePermits()
-                            )
-
-                            // 1) 安全转 Bitmap
-                            val rawBitmap = imageProxyToBitmapSafe(imageProxy)
-
-                            // 2) 先旋转
-                            val rotated = Bitmap.createBitmap(
-                                rawBitmap,
-                                0, 0, rawBitmap.width, rawBitmap.height,
-                                Matrix().apply {
-                                    postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
-                                },
-                                true
-                            )
-
-                            // 3) 再水平镜像（pivot 用旋转后的中心）
-                            val finalBitmap = Bitmap.createBitmap(
-                                rotated,
-                                0, 0, rotated.width, rotated.height,
-                                Matrix().apply {
-                                    postScale(-1f, 1f, rotated.width / 2f, rotated.height / 2f)
-                                },
-                                true
-                            )
-
-                            val w = finalBitmap.width
-                            val h = finalBitmap.height
-                            lastFrameWidth = w
-                            lastFrameHeight = h
-                            val byteBuffer = ByteBuffer.allocate(finalBitmap.byteCount)
-                            finalBitmap.copyPixelsToBuffer(byteBuffer)
-                            val bytes = byteBuffer.array()
-
-                            imageProxy.close()
-
-                            inferenceExecutor.execute {
-                                try {
-                                    processInferenceTask(bytes, w, h, finalBitmap)
-                                } finally {
-                                    semaphore.release()
-                                    MetricsManager.updateSemaphoreState(
-                                        semaphore.availablePermits(),
-                                        maxInFlight - semaphore.availablePermits()
-                                    )
-                                }
-                            }
-                        } else {
-                            MetricsManager.addDroppedFrame()
-                            imageProxy.close()
-                        }
+                        analyzeFrame(imageProxy)
                     }
                 }
 
@@ -261,458 +278,507 @@ class CameraFragment : Fragment() {
         }, ContextCompat.getMainExecutor(requireContext()))
     }
 
-    private fun processInferenceTask(bytes: ByteArray, w: Int, h: Int, finalBitmap: Bitmap) {
-        // ★ 双进程分支
+    private fun analyzeFrame(imageProxy: ImageProxy) {
+        val analyzeStart = SystemClock.elapsedRealtime()
+
         if (dualProcessMode) {
-            latestFrameBitmap = finalBitmap
-            inferenceClient?.infer(finalBitmap)
+            val client = ipcClient
+            if (client == null || !client.isConnected) {
+                imageProxy.close()
+                return
+            }
+
+            // 双进程不要每帧都发，尽量 80ms 以上一帧，减少排队
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastIpcSendMs < 80L) {
+                imageProxy.close()
+                return
+            }
+
+            if (!semaphore.tryAcquire()) {
+                MetricsManager.addDroppedFrame()
+                MetricsManager.updateSemaphoreState(
+                    semaphore.availablePermits(),
+                    RuntimeConfig.maxInFlight - semaphore.availablePermits()
+                )
+                imageProxy.close()
+                return
+            }
+
+            try {
+                val finalBitmap = buildFinalBitmap(imageProxy)
+                imageProxy.close()
+
+                lastIpcImgW = finalBitmap.width
+                lastIpcImgH = finalBitmap.height
+                lastIpcSendMs = now
+                lastAnalysisBitmap = finalBitmap
+
+                MetricsManager.updateSemaphoreState(
+                    semaphore.availablePermits(),
+                    RuntimeConfig.maxInFlight - semaphore.availablePermits()
+                )
+
+                // 关键：在独立发送线程创建 SharedMemory + Binder 调用，不阻塞相机线程
+                ipcSendExecutor.execute {
+                    try {
+                        client.infer(finalBitmap)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "ipc infer submit failed", e)
+                        semaphore.release()
+                        MetricsManager.updateSemaphoreState(
+                            semaphore.availablePermits(),
+                            RuntimeConfig.maxInFlight - semaphore.availablePermits()
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                imageProxy.close()
+                semaphore.release()
+                Log.e(TAG, "双进程送图失败", e)
+            }
             return
         }
 
-        // ===== 单进程模式 =====
-        val startTime = System.currentTimeMillis()
+        // 单进程
+        val now = SystemClock.elapsedRealtime()
+        if (!semaphore.tryAcquire()) {
+            MetricsManager.addDroppedFrame()
+            imageProxy.close()
+            return
+        }
 
-        // 1. 检测
-        val t1 = System.currentTimeMillis()
+        val requestId = requestCounter.incrementAndGet()
+        inFlightMap[requestId] = now
+        MetricsManager.updateSemaphoreState(
+            semaphore.availablePermits(),
+            RuntimeConfig.maxInFlight - semaphore.availablePermits()
+        )
+
+        try {
+            val finalBitmap = buildFinalBitmap(imageProxy)
+            imageProxy.close()
+
+            val w = finalBitmap.width
+            val h = finalBitmap.height
+            val byteBuffer = ByteBuffer.allocate(finalBitmap.byteCount)
+            finalBitmap.copyPixelsToBuffer(byteBuffer)
+            val bytes = byteBuffer.array()
+
+            lastAnalysisBitmap = finalBitmap
+
+            inferenceExecutor.execute {
+                try {
+                    processSingleTask(requestId, bytes, w, h, finalBitmap)
+                } finally {
+                    val removed = inFlightMap.remove(requestId)
+                    if (removed != null) {
+                        semaphore.release()
+                    }
+                    MetricsManager.updateSemaphoreState(
+                        semaphore.availablePermits(),
+                        RuntimeConfig.maxInFlight - semaphore.availablePermits()
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            imageProxy.close()
+            if (inFlightMap.remove(requestId) != null) {
+                semaphore.release()
+            }
+            Log.e(TAG, "单进程处理失败", e)
+        }
+    }
+
+    /**
+     * 统一旋转 + 前置镜像。单/双进程都基于这张图，保证坐标一致。
+     */
+    private fun buildFinalBitmap(imageProxy: ImageProxy): Bitmap {
+        val bitmap = imageProxy.toBitmap()
+        val matrix = Matrix()
+        matrix.postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
+        matrix.postScale(-1f, 1f, bitmap.width / 2f, bitmap.height / 2f)
+        return Bitmap.createBitmap(
+            bitmap,
+            0,
+            0,
+            bitmap.width,
+            bitmap.height,
+            matrix,
+            true
+        )
+    }
+
+    /**
+     * 双进程回调
+     */
+    private fun handleIpcResult(result: InferenceClient.InferenceResultData) {
+        try {
+            val w = if (lastIpcImgW > 0) lastIpcImgW else 640
+            val h = if (lastIpcImgH > 0) lastIpcImgH else 480
+
+            MetricsManager.update(
+                result.detectMs,
+                result.liveMs,
+                result.recMs,
+                result.totalMs
+            )
+
+            val coords = result.faceCoords
+            if (coords.size < 15) {
+                requireActivity().runOnUiThread {
+                    if (!isAdded || view == null) return@runOnUiThread
+                    overlayView?.updateFaces(emptyList())
+                    ivAlignedFace?.setImageBitmap(null)
+                    resetTemporalState()
+                    currentFrameFeature = null
+                }
+                return
+            }
+
+            val rect = RectF(coords[0], coords[1], coords[2], coords[3])
+            val score = coords[4]
+            val faceCount = result.faceCount
+
+            val landmarks = mutableListOf<PointF>()
+            for (i in 0 until 5) {
+                val px = coords[5 + i * 2]
+                val py = coords[6 + i * 2]
+                landmarks.add(mapPointToPreviewView(px, py, w, h))
+            }
+
+            val liveProb = result.liveProb.coerceIn(0f, 1f)
+            val (avgLive, isStaticPhoto) = updateLiveState(liveProb, coords)
+
+            val isLive = avgLive > LIVENESS_THRESHOLD && !isStaticPhoto
+
+            var identifyName = "未知 (Unknown)"
+            var matchScore = 0f
+            if (isLive && result.extractedFeature.isNotEmpty()) {
+                currentFrameFeature = result.extractedFeature
+                var bestName: String? = null
+                var bestScore = 0f
+                for ((name, saved) in FaceRepository.registeredFaces) {
+                    val sim = cosineSimilarity(result.extractedFeature, saved)
+                    if (sim > bestScore) {
+                        bestScore = sim
+                        bestName = name
+                    }
+                }
+                if (bestScore > 0.6f) {
+                    identifyName = bestName ?: "未知"
+                    matchScore = bestScore
+                }
+            } else {
+                currentFrameFeature = null
+            }
+
+            val alignedForDisplay = lastAnalysisBitmap?.let { bmp ->
+                try { alignFace(bmp, coords) } catch (_: Exception) { null }
+            }
+
+            requireActivity().runOnUiThread {
+                if (!isAdded || view == null) return@runOnUiThread
+                try {
+                    alignedForDisplay?.let { ivAlignedFace?.setImageBitmap(it) }
+
+                    val baseStatus = when {
+                        isStaticPhoto -> "检测到静态照片! 风险:高"
+                        !isLive -> "攻击(Spoof) 风险:${String.format("%.2f", 1f - avgLive)}"
+                        identifyName != "未知 (Unknown)" ->
+                            "$identifyName (${String.format("%.2f", matchScore)})"
+                        else -> "真人, 未注册"
+                    }
+                    val statusText = if (faceCount > 1) "$baseStatus [多人脸:取最高分]" else baseStatus
+
+                    val faceResult = FaceResult(
+                        bbox = mapRectToPreviewView(rect, w, h),
+                        landmarks = landmarks,
+                        detectScore = score,
+                        livenessScore = avgLive,
+                        isLive = isLive,
+                        matchName = statusText,
+                        matchScore = matchScore
+                    )
+                    overlayView?.updateFaces(listOf(faceResult))
+                } catch (e: Exception) {
+                    Log.e(TAG, "双进程 UI 更新异常", e)
+                }
+            }
+        } finally {
+            // 双进程每个 tryAcquire 对应一次回调
+            semaphore.release()
+            MetricsManager.updateSemaphoreState(
+                semaphore.availablePermits(),
+                RuntimeConfig.maxInFlight - semaphore.availablePermits()
+            )
+        }
+    }
+
+    /**
+     * 单进程推理
+     */
+    private fun processSingleTask(
+        requestId: Int,
+        bytes: ByteArray,
+        w: Int,
+        h: Int,
+        finalBitmap: Bitmap
+    ) {
+        val startTime = SystemClock.elapsedRealtime()
+
+        val detStart = SystemClock.elapsedRealtime()
         val resultCoords = detectFace(bytes, w, h)
-        val detectCost = System.currentTimeMillis() - t1
+        val detectMs = SystemClock.elapsedRealtime() - detStart
 
         if (resultCoords == null || resultCoords.size < 15) {
-            activity?.runOnUiThread {
+            requireActivity().runOnUiThread {
                 if (!isAdded || view == null) return@runOnUiThread
                 overlayView?.updateFaces(emptyList())
                 ivAlignedFace?.setImageBitmap(null)
-                recentRects.clear()
-                keypointHistory.clear()
-                liveScoreHistory.clear()
-                recentSimilarities.clear()
-                confirmedMatchName = null
-                confirmedMatchScore = 0f
-                matchFrameCount = 0
+                resetTemporalState()
                 currentFrameFeature = null
             }
             return
         }
 
-        val coords = resultCoords.copyOfRange(0, 15)
+        // 取最高分人脸
+        val faceCount = resultCoords.size / 15
+        var bestStart = 0
+        var bestScore = -1f
+        for (i in 0 until faceCount) {
+            val s = resultCoords[i * 15 + 4]
+            if (s > bestScore) {
+                bestScore = s
+                bestStart = i * 15
+            }
+        }
+        val coords = resultCoords.copyOfRange(bestStart, bestStart + 15)
+
         val rect = RectF(coords[0], coords[1], coords[2], coords[3])
         val score = coords[4]
 
-        // 2. 活体（2.7x 裁剪 → 80x80）
-        val t2 = System.currentTimeMillis()
+        // 活体
+        val liveStart = SystemClock.elapsedRealtime()
+        val liveRgb = cropLive80(finalBitmap, coords)
+        val liveProb = checkLiveness(liveRgb, 80, 80).coerceIn(0f, 1f)
+        val liveMs = SystemClock.elapsedRealtime() - liveStart
+
+        val (avgLive, isStaticPhoto) = updateLiveState(liveProb, coords)
+        val isLive = avgLive > LIVENESS_THRESHOLD && !isStaticPhoto
+
+        // 对齐 + 识别
+        val alignedFace = alignFace(finalBitmap, coords)
+        var identifyName = "未知 (Unknown)"
+        var matchScore = 0f
+        var recMs = 0L
+
+        if (isLive) {
+            val recStart = SystemClock.elapsedRealtime()
+            val recRgb = bitmapToRgb(alignedFace)
+            val extracted = extractFeature(recRgb)
+            recMs = SystemClock.elapsedRealtime() - recStart
+
+            if (extracted != null) {
+                currentFrameFeature = extracted
+                var bestName: String? = null
+                var bestSim = 0f
+                for ((name, saved) in FaceRepository.registeredFaces) {
+                    val sim = cosineSimilarity(extracted, saved)
+                    if (sim > bestSim) {
+                        bestSim = sim
+                        bestName = name
+                    }
+                }
+                if (bestSim > 0.6f) {
+                    identifyName = bestName ?: "未知"
+                    matchScore = bestSim
+                }
+            } else {
+                currentFrameFeature = null
+            }
+        } else {
+            currentFrameFeature = null
+        }
+
+        val totalMs = SystemClock.elapsedRealtime() - startTime
+        MetricsManager.update(detectMs, liveMs, recMs, totalMs)
+
+        val landmarks = mutableListOf<PointF>()
+        for (i in 0 until 5) {
+            val px = coords[5 + i * 2]
+            val py = coords[6 + i * 2]
+            landmarks.add(mapPointToPreviewView(px, py, w, h))
+        }
+
+        requireActivity().runOnUiThread {
+            if (!isAdded || view == null) return@runOnUiThread
+            try {
+                ivAlignedFace?.setImageBitmap(alignedFace)
+
+                val baseStatus = when {
+                    isStaticPhoto -> "检测到静态照片! 风险:高"
+                    !isLive -> "攻击(Spoof) 风险:${String.format("%.2f", 1f - avgLive)}"
+                    identifyName != "未知 (Unknown)" ->
+                        "$identifyName (${String.format("%.2f", matchScore)})"
+                    else -> "真人, 未注册"
+                }
+                val statusText = if (faceCount > 1) "$baseStatus [多人脸:取最高分]" else baseStatus
+
+                val faceResult = FaceResult(
+                    bbox = mapRectToPreviewView(rect, w, h),
+                    landmarks = landmarks,
+                    detectScore = score,
+                    livenessScore = avgLive,
+                    isLive = isLive,
+                    matchName = statusText,
+                    matchScore = matchScore
+                )
+                overlayView?.updateFaces(listOf(faceResult))
+            } catch (e: Exception) {
+                Log.e(TAG, "单进程 UI 更新异常", e)
+            }
+        }
+    }
+
+    /**
+     * 活体平滑 + 静态检测。按时间判断，不受 FPS 影响。
+     */
+    private fun updateLiveState(liveProb: Float, coords: FloatArray): Pair<Float, Boolean> {
+        liveScoreHistory.addLast(liveProb)
+        while (liveScoreHistory.size > 5) {
+            liveScoreHistory.removeFirst()
+        }
+        val avgLive = liveScoreHistory.average().toFloat()
+
+        val now = SystemClock.elapsedRealtime()
+        val currentRect = RectF(coords[0], coords[1], coords[2], coords[3])
+
+        if (lastRect == null) {
+            lastRect = currentRect
+            staticStartMs = now
+            return avgLive to false
+        }
+
+        val dx = abs(currentRect.centerX() - lastRect!!.centerX())
+        val dy = abs(currentRect.centerY() - lastRect!!.centerY())
+        val widthChange = abs(currentRect.width() - lastRect!!.width())
+
+        if (dx < 10f && dy < 10f && widthChange < 10f) {
+            // 保持不动，继续累计时间
+            if (staticStartMs == 0L) staticStartMs = now
+        } else {
+            staticStartMs = now
+        }
+
+        lastRect = currentRect
+        val isStaticPhoto = staticStartMs > 0L && (now - staticStartMs) > 800L
+        return avgLive to isStaticPhoto
+    }
+
+    private fun resetTemporalState() {
+        lastRect = null
+        staticStartMs = 0L
+        liveScoreHistory.clear()
+    }
+
+    private fun cropLive80(srcBitmap: Bitmap, coords: FloatArray): ByteArray {
+        val w0 = srcBitmap.width
+        val h0 = srcBitmap.height
         val cx = (coords[0] + coords[2]) / 2f
         val cy = (coords[1] + coords[3]) / 2f
         val boxW = coords[2] - coords[0]
         val boxH = coords[3] - coords[1]
         val newW = boxW * 2.7f
         val newH = boxH * 2.7f
-        val left = (cx - newW / 2).toInt().coerceIn(0, w - 1)
-        val top = (cy - newH / 2).toInt().coerceIn(0, h - 1)
-        val right = (cx + newW / 2).toInt().coerceIn(left + 1, w)
-        val bottom = (cy + newH / 2).toInt().coerceIn(top + 1, h)
 
-        val liveBitmap = Bitmap.createBitmap(finalBitmap, left, top, right - left, bottom - top)
-        val scaledLive = Bitmap.createScaledBitmap(liveBitmap, 80, 80, true)
-        val pixels = IntArray(80 * 80)
-        scaledLive.getPixels(pixels, 0, 80, 0, 0, 80, 80)
-        val rgbBytes = ByteArray(80 * 80 * 3)
+        val left = (cx - newW / 2f).toInt().coerceIn(0, w0 - 1)
+        val top = (cy - newH / 2f).toInt().coerceIn(0, h0 - 1)
+        val right = (cx + newW / 2f).toInt().coerceIn(left + 1, w0)
+        val bottom = (cy + newH / 2f).toInt().coerceIn(top + 1, h0)
+
+        val liveBitmap = Bitmap.createBitmap(srcBitmap, left, top, right - left, bottom - top)
+        val scaled = Bitmap.createScaledBitmap(liveBitmap, 80, 80, true)
+        return bitmapToRgb(scaled)
+    }
+
+    private fun bitmapToRgb(bitmap: Bitmap): ByteArray {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val rgb = ByteArray(w * h * 3)
         var idx = 0
         for (p in pixels) {
-            rgbBytes[idx++] = ((p shr 16) and 0xFF).toByte()
-            rgbBytes[idx++] = ((p shr 8) and 0xFF).toByte()
-            rgbBytes[idx++] = (p and 0xFF).toByte()
+            rgb[idx++] = ((p shr 16) and 0xFF).toByte()
+            rgb[idx++] = ((p shr 8) and 0xFF).toByte()
+            rgb[idx++] = (p and 0xFF).toByte()
         }
-        val currentLiveScore = checkLiveness(rgbBytes, 80, 80)
-        val liveCost = System.currentTimeMillis() - t2
-
-        liveScoreHistory.add(currentLiveScore)
-        if (liveScoreHistory.size > 10) liveScoreHistory.removeAt(0)
-        val avgLiveScore = liveScoreHistory.average().toFloat()
-
-        // 3. 静态照片检测（按时间窗口）
-        val isStaticPhoto = isStaticPhotoByTime(coords)
-
-        // geomStd 仅日志
-        val geometry = computeKeypointGeometry(coords)
-        keypointHistory.addLast(geometry)
-        while (keypointHistory.size > 15) keypointHistory.removeFirst()
-        val geomStd = computeGeometryStd()
-        Log.d("DynamicFake", "geomStd=$geomStd static=$isStaticPhoto")
-
-        val isLive = avgLiveScore > LIVENESS_THRESHOLD && !isStaticPhoto
-
-        // 4. 识别
-        val alignedFace = alignFace(finalBitmap, coords)
-        var identifyName = "未知 (Unknown)"
-        var matchScore = 0f
-        var recCost = 0L
-
-        if (isLive) {
-            val recW = alignedFace.width
-            val recH = alignedFace.height
-            val recPixels = IntArray(recW * recH)
-            alignedFace.getPixels(recPixels, 0, recW, 0, 0, recW, recH)
-            val recBytes = ByteArray(recW * recH * 3)
-            var recIdx = 0
-            for (p in recPixels) {
-                recBytes[recIdx++] = ((p shr 16) and 0xFF).toByte()
-                recBytes[recIdx++] = ((p shr 8) and 0xFF).toByte()
-                recBytes[recIdx++] = (p and 0xFF).toByte()
-            }
-            val t3 = System.currentTimeMillis()
-            val extractedFeature = extractFeature(recBytes)
-            recCost = System.currentTimeMillis() - t3
-
-            if (extractedFeature != null) {
-                currentFrameFeature = extractedFeature
-
-                var bestMatchName: String? = null
-                var bestScore = 0f
-                for ((name, savedFeature) in FaceRepository.registeredFaces) {
-                    val similarity = cosineSimilarity(extractedFeature, savedFeature)
-                    if (similarity > bestScore) {
-                        bestScore = similarity
-                        bestMatchName = name
-                    }
-                }
-
-                recentSimilarities.addLast(bestScore)
-                while (recentSimilarities.size > 5) recentSimilarities.removeFirst()
-                val avgSim = recentSimilarities.average().toFloat()
-
-                Log.d("RecogStability", "name=$bestMatchName rawSim=$bestScore avgSim=$avgSim confirm=$confirmedMatchName count=$matchFrameCount")
-
-                if (avgSim > MATCH_THRESHOLD && bestMatchName != null && recentSimilarities.size >= 5) {
-                    if (confirmedMatchName == bestMatchName) {
-                        matchFrameCount = min(matchFrameCount + 1, CONFIRM_FRAMES)
-                        confirmedMatchScore = avgSim
-                    } else {
-                        matchFrameCount++
-                        if (matchFrameCount >= CONFIRM_FRAMES) {
-                            confirmedMatchName = bestMatchName
-                            confirmedMatchScore = avgSim
-                            matchFrameCount = 0
-                        }
-                    }
-                } else {
-                    matchFrameCount = max(0, matchFrameCount - 1)
-                    if (matchFrameCount == 0) {
-                        confirmedMatchName = null
-                        confirmedMatchScore = 0f
-                    }
-                }
-
-                if (confirmedMatchName != null) {
-                    identifyName = confirmedMatchName!!
-                    matchScore = confirmedMatchScore
-                }
-            }
-        } else {
-            recentSimilarities.clear()
-            confirmedMatchName = null
-            confirmedMatchScore = 0f
-            matchFrameCount = 0
-        }
-
-        val totalCost = System.currentTimeMillis() - startTime
-        MetricsManager.update(detectCost, liveCost, recCost, totalCost)
-
-        // 5. UI 更新
-        activity?.runOnUiThread {
-            if (!isAdded || view == null) return@runOnUiThread
-            try {
-                ivAlignedFace?.setImageBitmap(alignedFace)
-
-                val landmarks = mutableListOf<PointF>()
-                for (i in 0 until 5) {
-                    val px = coords[5 + i * 2]
-                    val py = coords[6 + i * 2]
-                    landmarks.add(mapPointToPreviewView(px, py, w, h))
-                }
-
-                val statusText = when {
-                    isStaticPhoto -> "检测到静态照片!"
-                    !isLive -> "攻击 (Spoof)"
-                    identifyName != "未知 (Unknown)" ->
-                        "$identifyName (${String.format("%.2f", matchScore)})"
-                    else -> "真人, 未注册"
-                }
-
-                val faceResult = FaceResult(
-                    bbox = mapRectToPreviewView(rect, w, h),
-                    landmarks = landmarks,
-                    detectScore = score,
-                    livenessScore = avgLiveScore,
-                    isLive = isLive,
-                    matchName = statusText
-                )
-                overlayView?.updateFaces(listOf(faceResult))
-            } catch (e: Exception) {
-                Log.e(TAG, "UI渲染异常", e)
-            }
-        }
+        return rgb
     }
 
-    /**
-     * 双进程：收到推理进程返回结果
-     */
-    private fun handleRemoteInferenceResult(result: InferenceClient.InferenceResultData) {
-        // 无人脸
-        if (result.faceCount == 0 || result.faceCoords.size < 15) {
-            activity?.runOnUiThread {
-                if (!isAdded || view == null) return@runOnUiThread
-                overlayView?.updateFaces(emptyList())
-                ivAlignedFace?.setImageBitmap(null)
-                recentRects.clear()
-                keypointHistory.clear()
-                liveScoreHistory.clear()
-                recentSimilarities.clear()
-                confirmedMatchName = null
-                confirmedMatchScore = 0f
-                matchFrameCount = 0
-                currentFrameFeature = null
-            }
-            return
-        }
-
-        val coords = result.faceCoords
-        val rect = RectF(coords[0], coords[1], coords[2], coords[3])
-        val score = coords[4]
-
-        // 活体平滑
-        liveScoreHistory.add(result.liveProb)
-        if (liveScoreHistory.size > 10) liveScoreHistory.removeAt(0)
-        val avgLiveScore = liveScoreHistory.average().toFloat()
-
-        // 静态照片检测（时间窗口）
-        val isStaticPhoto = isStaticPhotoByTime(coords)
-
-        // geomStd 仅日志
-        val geometry = computeKeypointGeometry(coords)
-        keypointHistory.addLast(geometry)
-        while (keypointHistory.size > 15) keypointHistory.removeFirst()
-        val geomStd = computeGeometryStd()
-        Log.d("DynamicFake", "geomStd=$geomStd static=$isStaticPhoto")
-
-        val isLive = avgLiveScore > LIVENESS_THRESHOLD && !isStaticPhoto
-
-        // 识别
-        var identifyName = "未知 (Unknown)"
-        var matchScore = 0f
-
-        if (isLive && result.extractedFeature.isNotEmpty()) {
-            currentFrameFeature = result.extractedFeature
-
-            var bestMatchName: String? = null
-            var bestScore = 0f
-            for ((name, savedFeature) in FaceRepository.registeredFaces) {
-                val sim = cosineSimilarity(result.extractedFeature, savedFeature)
-                if (sim > bestScore) {
-                    bestScore = sim
-                    bestMatchName = name
-                }
-            }
-
-            recentSimilarities.addLast(bestScore)
-            while (recentSimilarities.size > 5) recentSimilarities.removeFirst()
-            val avgSim = recentSimilarities.average().toFloat()
-
-            Log.d("RecogStability", "name=$bestMatchName rawSim=$bestScore avgSim=$avgSim confirm=$confirmedMatchName count=$matchFrameCount")
-
-            if (avgSim > MATCH_THRESHOLD && bestMatchName != null && recentSimilarities.size >= 5) {
-                if (confirmedMatchName == bestMatchName) {
-                    matchFrameCount = min(matchFrameCount + 1, CONFIRM_FRAMES)
-                    confirmedMatchScore = avgSim
-                } else {
-                    matchFrameCount++
-                    if (matchFrameCount >= CONFIRM_FRAMES) {
-                        confirmedMatchName = bestMatchName
-                        confirmedMatchScore = avgSim
-                        matchFrameCount = 0
-                    }
-                }
-            } else {
-                matchFrameCount = max(0, matchFrameCount - 1)
-                if (matchFrameCount == 0) {
-                    confirmedMatchName = null
-                    confirmedMatchScore = 0f
-                }
-            }
-
-            if (confirmedMatchName != null) {
-                identifyName = confirmedMatchName!!
-                matchScore = confirmedMatchScore
-            }
-        } else {
-            recentSimilarities.clear()
-            confirmedMatchName = null
-            confirmedMatchScore = 0f
-            matchFrameCount = 0
-        }
-
-        MetricsManager.update(result.detectMs, result.liveMs, result.recMs, result.totalMs)
-
-        val srcBitmap = latestFrameBitmap
-        val w = srcBitmap?.width ?: lastFrameWidth
-        val h = srcBitmap?.height ?: lastFrameHeight
-
-        activity?.runOnUiThread {
-            if (!isAdded || view == null) return@runOnUiThread
-            try {
-                if (srcBitmap != null && !srcBitmap.isRecycled) {
-                    val previewAligned = alignFace(srcBitmap, coords)
-                    ivAlignedFace?.setImageBitmap(previewAligned)
-                }
-
-                val landmarks = mutableListOf<PointF>()
-                for (i in 0 until 5) {
-                    val px = coords[5 + i * 2]
-                    val py = coords[6 + i * 2]
-                    landmarks.add(mapPointToPreviewView(px, py, w, h))
-                }
-
-                val statusText = when {
-                    isStaticPhoto -> "检测到静态照片!"
-                    !isLive -> "攻击 (Spoof)"
-                    identifyName != "未知 (Unknown)" ->
-                        "$identifyName (${String.format("%.2f", matchScore)})"
-                    else -> "真人, 未注册"
-                }
-
-                val faceResult = FaceResult(
-                    bbox = mapRectToPreviewView(rect, w, h),
-                    landmarks = landmarks,
-                    detectScore = score,
-                    livenessScore = avgLiveScore,
-                    isLive = isLive,
-                    matchName = statusText
-                )
-                overlayView?.updateFaces(listOf(faceResult))
-            } catch (e: Exception) {
-                Log.e(TAG, "UI渲染异常", e)
-            }
-        }
-    }
-
-    /**
-     * 按时间窗口判断静态照片（单/双进程一致）
-     */
-    private fun isStaticPhotoByTime(coords: FloatArray): Boolean {
-        val now = System.currentTimeMillis()
-        val rect = RectF(coords[0], coords[1], coords[2], coords[3])
-        recentRects.addLast(TimedRect(now, rect))
-
-        while (recentRects.isNotEmpty() && now - recentRects.first().ts > STATIC_WINDOW_MS) {
-            recentRects.removeFirst()
-        }
-        if (recentRects.size < STATIC_MIN_FRAMES) return false
-
-        val first = recentRects.first().rect
-        val last = recentRects.last().rect
-        val drift = abs(last.centerX() - first.centerX()) +
-                abs(last.centerY() - first.centerY())
-        val refSize = max(last.width(), last.height()).coerceAtLeast(40f)
-        return drift < refSize * STATIC_DRIFT_RATIO
-    }
-
-    private fun computeKeypointGeometry(coords: FloatArray): FloatArray {
-        val leX = coords[5]; val leY = coords[6]
-        val reX = coords[7]; val reY = coords[8]
-        val noseX = coords[9]; val noseY = coords[10]
-        val lmX = coords[11]; val lmY = coords[12]
-        val rmX = coords[13]; val rmY = coords[14]
-
-        val eyeDist = sqrt((reX - leX) * (reX - leX) + (reY - leY) * (reY - leY))
-        if (eyeDist < 5f) return floatArrayOf(0f, 0f, 0f, 0f)
-
-        val eyeMidX = (leX + reX) / 2f
-        val eyeMidY = (leY + reY) / 2f
-        val mouthMidX = (lmX + rmX) / 2f
-        val mouthMidY = (lmY + rmY) / 2f
-
-        val eyeNoseDist = sqrt((noseX - eyeMidX) * (noseX - eyeMidX) +
-                (noseY - eyeMidY) * (noseY - eyeMidY)) / eyeDist
-        val noseMouthDist = sqrt((noseX - mouthMidX) * (noseX - mouthMidX) +
-                (noseY - mouthMidY) * (noseY - mouthMidY)) / eyeDist
-        val mouthWidth = sqrt((rmX - lmX) * (rmX - lmX) +
-                (rmY - lmY) * (rmY - lmY)) / eyeDist
-        val eyeAngle = atan2((reY - leY).toDouble(), (reX - leX).toDouble()).toFloat()
-
-        return floatArrayOf(eyeNoseDist, noseMouthDist, mouthWidth, eyeAngle)
-    }
-
-    private fun computeGeometryStd(): Float {
-        if (keypointHistory.size < 10) return -1f
-        var totalStd = 0f
-        for (d in 0 until 4) {
-            var sum = 0f; var sumSq = 0f
-            for (g in keypointHistory) {
-                sum += g[d]
-                sumSq += g[d] * g[d]
-            }
-            val n = keypointHistory.size.toFloat()
-            val mean = sum / n
-            val variance = (sumSq / n - mean * mean).coerceAtLeast(0f)
-            totalStd += sqrt(variance)
-        }
-        return totalStd / 4f
-    }
-
-    private fun cosineSimilarity(f1: FloatArray, f2: FloatArray): Float {
-        var dotProduct = 0.0f
-        var norm1 = 0.0f
-        var norm2 = 0.0f
-        for (i in f1.indices) {
-            dotProduct += f1[i] * f2[i]
-            norm1 += f1[i] * f1[i]
-            norm2 += f2[i] * f2[i]
-        }
-        return if (norm1 == 0.0f || norm2 == 0.0f) 0.0f
-        else (dotProduct / (sqrt(norm1) * sqrt(norm2)))
-    }
-
-    /** 3 点对齐（左眼、右眼、鼻子），避免 Android setPolyToPoly 5 点抛异常 */
     private fun alignFace(srcBitmap: Bitmap, coords: FloatArray): Bitmap {
-        val detectedLandmarks = floatArrayOf(
+        if (!coords.all { it.isFinite() }) {
+            return Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888)
+        }
+
+        val detected = floatArrayOf(
             coords[5], coords[6],
             coords[7], coords[8],
-            coords[9], coords[10]
+            coords[9], coords[10],
+            coords[11], coords[12],
+            coords[13], coords[14]
         )
-        val standard3 = floatArrayOf(
-            38.2946f, 51.6963f,
-            73.5318f, 51.5014f,
-            56.0252f, 71.7366f
-        )
+
         val matrix = Matrix()
-        try {
-            matrix.setPolyToPoly(detectedLandmarks, 0, standard3, 0, 3)
+        val ok = try {
+            matrix.setPolyToPoly(detected, 0, standardLandmarks, 0, 5)
         } catch (e: Exception) {
-            return cropByBoundingBox(srcBitmap, coords)
+            false
         }
-        val alignedBitmap = Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(alignedBitmap)
-        canvas.drawColor(android.graphics.Color.DKGRAY)
-        try {
-            canvas.drawBitmap(srcBitmap, matrix, android.graphics.Paint())
+
+        if (!ok) return cropByBoundingBox(srcBitmap, coords)
+
+        val aligned = Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(aligned)
+        canvas.drawColor(Color.DKGRAY)
+        return try {
+            canvas.drawBitmap(srcBitmap, matrix, Paint())
+            aligned
         } catch (e: Exception) {
-            return cropByBoundingBox(srcBitmap, coords)
+            cropByBoundingBox(srcBitmap, coords)
         }
-        return alignedBitmap
     }
 
     private fun cropByBoundingBox(srcBitmap: Bitmap, coords: FloatArray): Bitmap {
         try {
-            val left = coords[0].coerceIn(0f, srcBitmap.width.toFloat() - 1)
-            val top = coords[1].coerceIn(0f, srcBitmap.height.toFloat() - 1)
-            val right = coords[2].coerceIn(left + 1, srcBitmap.width.toFloat())
-            val bottom = coords[3].coerceIn(top + 1, srcBitmap.height.toFloat())
-            val w = (right - left).toInt()
-            val h = (bottom - top).toInt()
-            val cropped = Bitmap.createBitmap(srcBitmap, left.toInt(), top.toInt(), w, h)
+            val w0 = srcBitmap.width
+            val h0 = srcBitmap.height
+            val l = coords[0].coerceIn(0f, w0 - 1f).toInt()
+            val t = coords[1].coerceIn(0f, h0 - 1f).toInt()
+            val r = coords[2].coerceIn(l + 1f, w0.toFloat()).toInt()
+            val b = coords[3].coerceIn(t + 1f, h0.toFloat()).toInt()
+
+            val cropped = Bitmap.createBitmap(srcBitmap, l, t, (r - l).coerceAtLeast(1), (b - t).coerceAtLeast(1))
             return Bitmap.createScaledBitmap(cropped, 112, 112, true)
         } catch (e: Exception) {
             return Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888)
         }
+    }
+
+    private fun cosineSimilarity(f1: FloatArray, f2: FloatArray): Float {
+        var dot = 0f
+        var n1 = 0f
+        var n2 = 0f
+        val n = minOf(f1.size, f2.size)
+        for (i in 0 until n) {
+            dot += f1[i] * f2[i]
+            n1 += f1[i] * f1[i]
+            n2 += f2[i] * f2[i]
+        }
+        if (n1 == 0f || n2 == 0f) return 0f
+        return dot / (sqrt(n1) * sqrt(n2))
     }
 
     private fun mapRectToPreviewView(rect: RectF, imageWidth: Int, imageHeight: Int): RectF {
@@ -720,48 +786,123 @@ class CameraFragment : Fragment() {
         val viewWidth = pv.width.toFloat()
         val viewHeight = pv.height.toFloat()
         if (viewWidth == 0f || viewHeight == 0f) return rect
+
         val scale = max(viewWidth / imageWidth, viewHeight / imageHeight)
         val offsetX = (viewWidth - imageWidth * scale) / 2f
         val offsetY = (viewHeight - imageHeight * scale) / 2f
+
         return RectF(
-            rect.left * scale + offsetX, rect.top * scale + offsetY,
-            rect.right * scale + offsetX, rect.bottom * scale + offsetY
+            rect.left * scale + offsetX,
+            rect.top * scale + offsetY,
+            rect.right * scale + offsetX,
+            rect.bottom * scale + offsetY
         )
     }
 
-    private fun mapPointToPreviewView(x: Float, y: Float, imageWidth: Int, imageHeight: Int): PointF {
+    private fun mapPointToPreviewView(
+        x: Float,
+        y: Float,
+        imageWidth: Int,
+        imageHeight: Int
+    ): PointF {
         val pv = previewView ?: return PointF(x, y)
         val viewWidth = pv.width.toFloat()
         val viewHeight = pv.height.toFloat()
         if (viewWidth == 0f || viewHeight == 0f) return PointF(x, y)
+
         val scale = max(viewWidth / imageWidth, viewHeight / imageHeight)
         val offsetX = (viewWidth - imageWidth * scale) / 2f
         val offsetY = (viewHeight - imageHeight * scale) / 2f
+
         return PointF(x * scale + offsetX, y * scale + offsetY)
+    }
+
+    fun updateInferenceThreads(n: Int) {
+        val size = n.coerceIn(1, 8)
+        RuntimeConfig.inferenceThreads = size
+
+        if (dualProcessMode) {
+            ipcClient?.setThreadPoolSize(size)
+        } else {
+            val old = inferenceExecutor
+            inferenceExecutor = Executors.newFixedThreadPool(size) { r ->
+                Thread(r, "InferenceThread-$size")
+            }
+            old.shutdown()
+        }
+
+        MetricsManager.updateThreadConfig(size, RuntimeConfig.maxInFlight)
+    }
+
+    fun updateMaxInFlight(newMax: Int) {
+        val target = newMax.coerceIn(1, 8)
+        val old = RuntimeConfig.maxInFlight
+        if (target == old) return
+
+        RuntimeConfig.maxInFlight = target
+        val diff = target - old
+        if (diff > 0) {
+            semaphore.release(diff)
+        } else {
+            repeat(-diff) {
+                semaphore.tryAcquire()
+            }
+        }
+
+        MetricsManager.updateThreadConfig(RuntimeConfig.inferenceThreads, target)
+        MetricsManager.updateSemaphoreState(
+            semaphore.availablePermits(),
+            target - semaphore.availablePermits()
+        )
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
+        if (activeInstance === this) activeInstance = null
+        if (activeClient === ipcClient) activeClient = null
+
         try {
-            context?.let { ctx ->
-                ProcessCameraProvider.getInstance(ctx).get().unbindAll()
-            }
+            ProcessCameraProvider.getInstance(requireContext()).get().unbindAll()
         } catch (e: Exception) {
             Log.e(TAG, "解绑相机失败", e)
         }
+
         previewView = null
         overlayView = null
         ivAlignedFace = null
+        lastAnalysisBitmap = null
 
         cameraExecutor.shutdown()
         inferenceExecutor.shutdown()
-
-        inferenceClient?.unbind()
-        inferenceClient = null
+        ipcSendExecutor.shutdown()
+        watchdogExecutor.shutdownNow()
+        ipcClient?.unbind()
+        ipcClient = null
     }
 
     companion object {
-        init { System.loadLibrary("native-lib") }
+        const val TAG = "CameraFragment"
+        const val LIVENESS_THRESHOLD = 0.6f
+
+        init {
+            System.loadLibrary("native-lib")
+        }
+
+        @Volatile
         var currentFrameFeature: FloatArray? = null
+
+        @Volatile
+        var activeInstance: CameraFragment? = null
+
+        @Volatile
+        var activeClient: InferenceClient? = null
+
+        fun setInferenceThreads(n: Int) {
+            activeInstance?.updateInferenceThreads(n)
+        }
+
+        fun setMaxInFlight(n: Int) {
+            activeInstance?.updateMaxInFlight(n)
+        }
     }
 }

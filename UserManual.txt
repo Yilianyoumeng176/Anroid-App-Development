@@ -1,0 +1,226 @@
+====================================================================
+《操作系统》综合实验项目总结
+项目：基于 Android 平台的轻量化 AI 模型部署与优化
+——前置摄像头人脸检测、识别与活体检测
+App 名称：智眸人脸（FaceDetectDemo）
+====================================================================
+
+一、项目概述
+本项目在 Android 真机上实现了一款可离线运行的人脸分析 App，使用前置摄像头实时采集画面，在设备端依次完成：
+1. 人脸检测与 5 点关键点定位（SCRFD-500M-KPS，NCNN）
+2. 活体检测（MiniFASNetV2，NCNN）
+3. 人脸对齐与特征提取识别（EdgeFace-XXS / MobileFaceNet 类模型，NCNN）
+同时将操作系统课程中的进程、线程、Binder IPC、SharedMemory、Semaphore 背压、CPU 调度、异常恢复、I/O 事件链等机制真实落地到 App 运行中，并完成了单/双进程、线程数、背压上限、故障注入等对照实验。
+
+二、已实现的核心功能
+1. 前置摄像头实时预览
+- 使用 CameraX 绑定 DEFAULT_FRONT_CAMERA，支持 CAMERA 权限申请与拒绝引导。
+- ImageAnalysis 配置 STRATEGY_KEEP_ONLY_LATEST + RGBA_8888。
+- 处理屏幕旋转与前置摄像头镜像，统一生成分析用 Bitmap。
+- OverlayView 绘制人脸框、5 个关键点、置信度、身份/活体/攻击状态。
+- 右上角 ImageView 展示 112×112 对齐后的人脸缩略图。
+
+2. 本地人脸注册与管理
+- 从实时预览页捕获当前帧特征。
+- 支持输入姓名注册、同名重复提示、改名、单项删除、清空全部。
+- 模板以 JSON 持久化到 SharedPreferences（FaceDb）。
+- 识别时使用余弦相似度匹配，阈值默认 0.6，未知身份显示“未知 (Unknown)”。
+
+3. 活体检测与稳定化
+- MiniFASNetV2 输入 80×80，对人脸框按 2.7 倍扩展裁剪。
+- 输出 3 类 Softmax，取真人类别概率作为 liveProb。
+- 客户端维护长度为 5 的滑动窗口均值，减少单帧抖动。
+- 增加静态照片时间判据：人脸框中心/宽度变化小于阈值并持续超过 800ms，判定高风险静态照片。
+- 先活体、后识别：活体不通过时跳过对齐和特征提取，节省算力并防止攻击样本污染模板库。
+
+4. 单进程 / 双进程可切换
+- 双进程（默认）：主进程负责 UI、Camera、Semaphore、指标；:inference 独立进程负责三模型推理，通过 AIDL + Binder 通信。
+- 单进程：推理直接在 App 主进程内通过 JNI 调用 NCNN。
+- 切换配置统一在 AppPreferences（文件 app_prefs，key dual_process_enabled）。
+- 系统状态页按钮可切换并自动重启 App 使模式生效。
+
+5. 系统状态页
+- 显示当前运行模式、主进程 PID、推理进程 PID。
+- 显示相机线程名、推理线程名、IPC 连接状态、IPC 次数、平均 IPC 时延。
+- 显示有效分析 FPS、在途推理任务数、剩余信号量许可、累计丢帧、超时帧。
+- 显示人脸检测、活体检测、特征提取、单帧总耗时及进度条。
+- 提供 1/2/4 线程与背压上限 1/2/4 快捷按钮。
+- 底部提供单/双进程切换按钮（自动重启）。
+
+6. 模拟测试 / 实验台页
+- 模拟推理崩溃：双进程下触发 :inference 进程自杀，验证断连与自动重连。
+- 模拟 IPC 超时：将服务端推理延迟设为 4000ms，触发客户端 3s 超时看门狗。
+- 恢复正常推理：延迟恢复为 0。
+- 切换推理线程池：1 / 2 / 4。
+- 切换背压上限：1 / 2 / 4。
+- 数据采集：开始记录、停止记录、导出 CSV。
+- 实时显示在途任务、剩余许可、丢帧、超时、当前线程/背压配置、样本数。
+
+三、C++ / JNI / NCNN 模型部署实现
+1. 构建配置
+- CMakeLists.txt：CMake 3.22.1，C++17。
+- 头文件与库来自 app/src/main/jni/ncnn-20261020-android-vulkan/${ANDROID_ABI}。
+- find_package(ncnn REQUIRED)，编译 native-lib 共享库，源文件：
+  native-lib.cpp、scrfd.cpp、liveness.cpp、facerec.cpp。
+- 链接 ncnn、android、log、jnigraphics。
+- 工程包含 arm64-v8a、armeabi-v7a、riscv64、x86、x86_64 的 NCNN 预编译目录。
+
+2. native-lib.cpp
+- 全局持有 SCRFD*、Liveness*、FaceRec* 三个模型实例，初始化时若为空则 new，之后复用。
+- 为 CameraFragment（单进程）提供 JNI：
+  initModel/detectFace、initLiveness/checkLiveness、initFaceRec/extractFeature。
+- 为 InferenceService（双进程）提供对应 nativeInitModel/nativeDetectFace 等包装接口。
+- 同一套 Native 模型代码同时服务单进程与双进程模式。
+
+3. SCRFD 人脸检测（scrfd.cpp）
+- 构造时设置 net.opt.use_vulkan_compute = false，net.opt.num_threads = 4。
+- 加载 assets 中 det.param / det.bin。
+- 预处理：
+  - 目标尺寸 640，按 min 比例缩放；
+  - from_pixels_resize 使用 PIXEL_RGBA2BGR；
+  - 用 copy_make_border 做 letterbox padding 到 640×640；
+  - 均值 127.5，归一化 1/128。
+- 推理：
+  - 输入层 in0；
+  - stride 8/16/32 三路输出：
+    score out0/out1/out2，bbox out3/out4/out5，kps out6/out7/out8；
+  - 置信度阈值 0.5，NMS 阈值 0.45；
+  - 解码框和 5 个关键点，减去 padding 并除以缩放比还原坐标。
+- 返回扁平 float 数组：每张脸 15 个值 = x1,y1,x2,y2,score + 5×(x,y)。
+
+4. MiniFASNetV2 活体检测（liveness.cpp）
+- 构造时 use_vulkan_compute = false，num_threads = 2。
+- 加载 live.param / live.bin。
+- 输入 80×80，PIXEL_RGB2BGR，均值 0，归一化 1/255。
+- 输入层 in0，输出层 out0。
+- 对前 3 个输出做 Softmax，返回第 3 类（索引 2）作为真人概率 p2；
+  日志输出“攻击1、攻击2、真人”三类概率。
+
+5. 人脸识别特征提取（facerec.cpp）
+- 构造时 use_vulkan_compute = false，num_threads = 2。
+- 加载 face.param / face.bin。
+- 输入 112×112 RGB，均值 127.5，归一化 1/128。
+- 自动尝试输入层名 input/data/in0，自动尝试输出层名 output/fc1/out0/prob。
+- 将输出展平为特征向量并做 L2 归一化，返回给 Java 层做余弦相似度匹配。
+- 特征维度由模型实际输出动态决定（代码按 out.w*h*c 展平）。
+
+四、操作系统机制实现
+1. 进程管理与 IPC
+- AndroidManifest 中 InferenceService 指定 android:process=":inference"。
+- AIDL：IInferenceService、IInferenceCallback。
+- 主进程 InferenceClient 负责 bindService、DeathRecipient/linkToDeath、超时看门狗、自动重连。
+- 推理进程 InferenceService 持有推理线程池，Binder 线程池接收请求并投递到 Worker。
+- IPC 日志记录 requestId、接收/开始/完成时间、线程名、queueMs、serviceMs。
+- 支持 setThreadPoolSize、getPid、setInferDelayMs、crashForTest。
+
+2. SharedMemory 跨进程传图
+- 主进程将 Bitmap 像素写入 SharedMemory，通过 AIDL 传递给推理进程。
+- 推理进程 mapReadOnly 读取并重建 Bitmap。
+- 客户端维护 shmPool（最多 4 块）复用，减少每帧创建/销毁。
+- 规避 Binder 1MB 事务限制，降低拷贝开销。
+
+3. 线程创建与调度
+- UI 主线程：只负责界面与状态展示，不执行模型推理。
+- CameraThread：CameraX 图像分析回调、Bitmap 旋转/镜像、投递任务。
+- IpcSendThread：双进程下执行 SharedMemory 写入与 Binder infer 调用，避免阻塞相机线程。
+- InferenceWorker-1/2/4：双进程推理进程内线程池，或单进程固定线程池，执行三模型串联。
+- SemaphoreWatchdog：单进程在途任务超时检查并释放许可。
+- IpcWatchdog：双进程 pending IPC 请求 3s 超时清理。
+- NCNN 内部线程：SCRFD 4 线程，Live 2 线程，FaceRec 2 线程。
+- 由此可解释：单进程再把外部推理线程池开到 2/4 时，会出现外部线程池与 NCNN 内部线程叠加导致的 CPU 超额订阅/调度竞争，detectMs 明显升高；双进程因进程隔离更稳定。
+
+4. Semaphore 同步与背压
+- 主进程维护 Semaphore(RuntimeConfig.maxInFlight)。
+- 相机分析线程 tryAcquire() 非阻塞获取许可，失败则 addDroppedFrame() 并丢弃该帧。
+- 正常回调、IPC onError、发送异常、单进程 finally、超时看门狗路径均 release()。
+- 状态页实时展示剩余许可、在途任务、丢帧数。
+- 报告口径：Java Semaphore 是主进程内的线程级限流，不是跨进程共享信号量；跨进程背压由“有限在途请求 + Binder 回调释放”形成。
+
+5. 异常与超时处理
+- 双进程：linkToDeath 检测服务死亡，清理 pending、通知 UI、1s 后自动重连。
+- IPC 3s 超时看门狗：超时后移除 pending、回收 SharedMemory、回调 onError 触发释放许可。
+- 超时后晚到的旧回调会被识别为 stale callback 并忽略。
+- 单进程：inFlightMap + 看门狗检测超过 3s 的任务并释放许可。
+- 模拟测试页可主动注入崩溃与 4s 延迟，验证异常路径。
+
+6. CameraX I/O 事件链
+- 分层链路：
+  摄像头硬件/驱动 → Camera HAL → CameraService → CameraX ImageAnalysis 回调
+  → CameraThread → Semaphore/任务投递 → 单进程线程或 Binder/SharedMemory
+  → InferenceWorker 三模型 → 回调主进程 → UI 更新。
+- 应用层通过 SystemClock/nanoTime 与日志记录各阶段时间；使用 Android Studio Profiler（Capture System Activities / System Trace）和 Perfetto 观察线程 Running/Runnable/Sleeping、Binder 等待与唤醒关系。
+- 明确说明：普通 App 不能读取底层硬件 IRQ，分析边界止于应用层可观测回调与线程唤醒。
+
+五、UI 与页面结构
+1. MainActivity + BottomNavigationView，四个 Tab：
+   - 实时预览（CameraFragment）
+   - 人员注册（RegisterFragment）
+   - 系统状态（StatusFragment）
+   - 模拟测试（TestFragment）
+2. fragment_camera.xml：PreviewView + OverlayView + 右上角 112dp 对齐人脸 ImageView。
+3. fragment_register.xml：录入姓名、注册、清空全部、RecyclerView 列表。
+4. fragment_status.xml：深色仪表盘，包含 PID/线程、大号 FPS、并发与背压状态、线程/背压按钮、三模型耗时进度条、总耗时、IPC 信息、单双进程切换按钮。
+5. fragment_test.xml：进程与 IPC、线程调度、信号量与背压、数据采集与导出四个卡片。
+6. item_person.xml：头像首字、姓名、编辑/删除按钮。
+
+六、数据采集与实验
+1. MetricsManager 采集字段
+timeMs、processMode、threads、maxInFlight、detectMs、liveMs、recMs、totalMs、
+fps、droppedFrames、timeoutFrames、semaphoreAvailable、inFlightTasks。
+支持开始/停止记录、内存样本缓存、导出 CSV 到 Android/data/.../files/metrics_*.csv。
+
+2. 已完成对照
+- 单进程 vs 双进程 × 推理线程 1/2/4（maxInFlight=2）
+- 双进程 Semaphore 背压 maxInFlight=1/2/4（threads=1）
+- 模拟推理进程崩溃与自动重连
+- 模拟 IPC 超时与恢复
+- Android Studio Profiler / System Trace 采集 I/O 事件链
+
+3. 主要实验现象
+- 双进程 IPC 额外开销约 1.3–1.6ms，远小于三模型推理本身。
+- 双进程三组线程 total P95 约 86–94ms，稳定；单进程 threads=2/4 时 P95 约 199–218ms，detectMs 从约 50ms 升至 117–126ms。
+- 原因：单进程外部线程池与 NCNN 内部线程（SCRFD=4，Live=2，Rec=2）叠加，引发 CPU 竞争/超额订阅；双进程进程隔离后未出现该恶化。
+- 单进程丢帧率高（约 87–91%）是有界 Semaphore + 相机高帧率下的正常背压结果；双进程通过 80ms 发送节流把 Semaphore 丢帧压低到约 2–3%，但该节流跳帧未计入 droppedFrames，报告需注明口径。
+- 双进程背压上限 1/2/4 时，在途任务、剩余许可、排队/延迟 P95、丢帧趋势可用于说明“有界丢弃换稳定，吞吐提高不等于响应更快”。
+
+4. Python 分析脚本 analyze_metrics.py
+- 合并 metrics_*.csv，按 processMode/threads/maxInFlight 分组。
+- 重算有效 FPS = N / 首尾时间差 × 1000。
+- 计算三阶段与 total 均值/P50/P95、IPC/调度残差、丢帧近似率、Semaphore 最小值、在途峰值。
+- 基于 MAD 规则标记异常帧，输出剔除前后汇总。
+- 生成线程调度柱状图、背压折线图、箱线图、单双进程对比图。
+
+七、模型轻量化与系统优化总结
+1. 模型/推理侧
+- 选用移动端轻量模型：SCRFD-500M-KPS、MiniFASNetV2（80×80）、EdgeFace-XXS/MobileFaceNet 类轻量识别主干。
+- 模型常驻复用：Native 全局指针只加载一次，推理复用。
+- 活体门控跳过识别：攻击帧不做对齐与特征提取，节省算力。
+- 输入尺寸受控：活体 80×80，识别 112×112。
+- 实际 NCNN 运行使用 CPU（代码中 use_vulkan_compute=false），并设置 NCNN 内部线程数为 SCRFD=4、Live=2、Rec=2。
+- 工程已引入 NCNN Vulkan 预编译包目录，但当前代码关闭 Vulkan，保证了兼容性与基线稳定；若报告需要模型侧前后对照，可补充说明“已集成 Vulkan 包但基线选 CPU”或后续切换测试。
+
+2. 系统/应用侧
+- 双进程隔离 + Binder AIDL + SharedMemory 零拷贝 + shmPool 复用。
+- IpcSendThread 解耦相机线程与 Binder 调用。
+- CameraX KEEP_ONLY_LATEST + 双进程 80ms 发送节流。
+- Semaphore 有界背压与非阻塞丢帧。
+- 异常/超时路径统一释放许可，防止泄漏。
+- UI 指标每秒刷新一次，录制样本独立缓存。
+
+八、已知局限与注意事项
+1. 精度结论仅基于教学小样本，不能代表真实大规模场景。
+2. 活体检测对强反光、侧脸、屏幕摩尔纹、打印材质可能误判。
+3. 双进程 droppedFrames 未统计 80ms 节流跳过的帧，真实相机丢帧率高于 CSV。
+4. 单进程 threads=2/4 存在 NCNN 内部线程与外部线程池超额订阅问题。
+5. CSV 中 total-(detect+live+rec) 是服务端内部残差，真实 IPC 时延应看 InferenceClient 的 binderCallMs / ipcAvgLatencyMs。
+6. 普通 App 不能读取硬件 IRQ，I/O 分析边界到 CameraX 回调与线程调度。
+7. Java Semaphore 不是跨进程信号量。
+8. MockInferenceEngine 仅用于界面/流程联调，最终验收以真机 NCNN 模型为准。
+9. 若未做 FP16/INT8/Vulkan 前后对照，报告中应如实说明，不预设量化一定加速。
+
+九、交付物状态
+- Android Studio 完整工程（Kotlin + JNI/C++ + NCNN + AIDL + XML）已完成。
+- APK 可自行导出。
+- README.md、analyze_metrics.py、实验 CSV、汇总 CSV、对比图、Profiler 截图、故障/超时录屏均已具备或可整理。
+- 剩余主要是把上述内容整理进实验报告和 15–20 页 PPT，并做现场演示准备。
+====================================================================

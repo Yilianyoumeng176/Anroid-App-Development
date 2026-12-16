@@ -13,6 +13,7 @@ import android.os.Looper
 import android.os.SharedMemory
 import android.os.SystemClock
 import android.util.Log
+import com.example.facedetectdemo.data.local.MetricsManager
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -90,7 +91,7 @@ class InferenceClient(
                 return
             }
 
-            Log.i(TAG, "onServiceConnected pid=${android.os.Process.myPid()}")
+            Log.i(TAG, "onServiceConnected mainPid=${android.os.Process.myPid()}")
             val svc = IInferenceService.Stub.asInterface(binder)
             service = svc
             serviceBinder = binder
@@ -108,7 +109,16 @@ class InferenceClient(
                 Log.e(TAG, "linkToDeath failed", e)
             }
 
+            inferencePid = try {
+                svc.getPid()
+            } catch (e: Exception) {
+                Log.w(TAG, "getPid failed: ${e.message}")
+                0
+            }
+
+            MetricsManager.updateServiceState(true, inferencePid, reconnectCount)
             saveStats(true)
+
             mainHandler.post {
                 onConnectionChanged(true, inferencePid)
             }
@@ -131,7 +141,7 @@ class InferenceClient(
             while (shmPool.isNotEmpty()) {
                 val s = shmPool.removeFirst()
                 if (s.size >= size) return s
-                try { s.close() } catch (_: Exception) {}
+                closeShm(s)
             }
         }
         return SharedMemory.create("frame_${System.nanoTime()}", size)
@@ -139,26 +149,30 @@ class InferenceClient(
 
     private fun recycleShm(shm: SharedMemory) {
         synchronized(shmLock) {
-            if (shmPool.size < 2) {
+            if (shmPool.size < SHM_POOL_MAX) {
                 shmPool.addLast(shm)
             } else {
-                try { shm.close() } catch (_: Exception) {}
+                closeShm(shm)
             }
         }
     }
 
     private fun closeShm(shm: SharedMemory) {
-        try { shm.close() } catch (_: Exception) {}
+        try {
+            shm.close()
+        } catch (_: Exception) {
+        }
     }
 
     private fun timeoutPendingRequests() {
         val now = SystemClock.elapsedRealtime()
         val timeoutMs = 3000L
         val entries = pending.entries.toList()
+
         for ((reqId, req) in entries) {
             if (now - req.startMs > timeoutMs) {
                 if (pending.remove(reqId, req)) {
-                    closeShm(req.shm)
+                    recycleShm(req.shm)
                     Log.e(TAG, "IPC request timeout req=$reqId after ${now - req.startMs}ms")
                     mainHandler.post {
                         onError(reqId, "IPC request timeout")
@@ -177,20 +191,23 @@ class InferenceClient(
 
         val entries = pending.entries.toList()
         pending.clear()
+
         for ((reqId, req) in entries) {
-            closeShm(req.shm)
+            recycleShm(req.shm)
             mainHandler.post {
                 onError(reqId, "inference service died: $reason")
             }
         }
 
-        saveStats(false)
-        mainHandler.post {
-            onConnectionChanged(false, 0)
-        }
-
         if (wasConnected) {
             reconnectCount++
+        }
+
+        MetricsManager.updateServiceState(false, 0, reconnectCount)
+        saveStats(false)
+
+        mainHandler.post {
+            onConnectionChanged(false, 0)
         }
 
         if (shouldReconnect.get()) {
@@ -212,6 +229,7 @@ class InferenceClient(
 
         shouldReconnect.set(true)
         val intent = Intent(appContext, InferenceService::class.java)
+
         try {
             val ok = appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
             Log.i(TAG, "bindService result=$ok")
@@ -233,14 +251,17 @@ class InferenceClient(
         if (binder != null && recipient != null) {
             try {
                 binder.unlinkToDeath(recipient, 0)
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            }
         }
 
         val entries = pending.entries.toList()
         pending.clear()
         for ((reqId, req) in entries) {
             closeShm(req.shm)
-            mainHandler.post { onError(reqId, "client unbind") }
+            mainHandler.post {
+                onError(reqId, "client unbind")
+            }
         }
 
         synchronized(shmLock) {
@@ -258,6 +279,8 @@ class InferenceClient(
         serviceBinder = null
         isConnected = false
         inferencePid = 0
+
+        MetricsManager.updateServiceState(false, 0, reconnectCount)
         saveStats(false)
     }
 
@@ -268,6 +291,38 @@ class InferenceClient(
             svc.setThreadPoolSize(size.coerceIn(1, 8))
         } catch (e: Exception) {
             Log.e(TAG, "setThreadPoolSize failed", e)
+        }
+    }
+
+    fun crashServiceForTest() {
+        val svc = service
+        if (svc == null || !isConnected) {
+            Log.w(TAG, "crashServiceForTest: service not connected")
+            return
+        }
+        try {
+            svc.crashForTest()
+        } catch (e: Exception) {
+            Log.w(TAG, "crashServiceForTest failed: ${e.message}")
+        }
+    }
+
+    fun setInferDelayMs(delayMs: Int) {
+        val svc = service
+        if (svc == null || !isConnected) return
+        try {
+            svc.setInferDelayMs(delayMs.coerceIn(0, 10000))
+        } catch (e: Exception) {
+            Log.w(TAG, "setInferDelayMs failed: ${e.message}")
+        }
+    }
+
+    fun getServicePid(): Int {
+        val svc = service ?: return 0
+        return try {
+            svc.getPid()
+        } catch (e: Exception) {
+            0
         }
     }
 
@@ -330,6 +385,13 @@ class InferenceClient(
                     }
 
                     inferencePid = pid
+                    MetricsManager.updateIpcStats(
+                        ipcTotalCount,
+                        getAvgIpcLatencyMs(),
+                        getAvgE2eLatencyMs()
+                    )
+                    MetricsManager.updateServiceState(true, inferencePid, reconnectCount)
+
                     saveStatsThrottled(true)
 
                     mainHandler.post {
@@ -356,7 +418,7 @@ class InferenceClient(
                 override fun onError(reqId: Int, message: String?) {
                     val pendingReq = pending.remove(reqId)
                     if (pendingReq != null) {
-                        closeShm(pendingReq.shm)
+                        recycleShm(pendingReq.shm)
                     } else {
                         closeShm(finalShm)
                     }
@@ -368,7 +430,11 @@ class InferenceClient(
             }
 
             val binderStart = SystemClock.elapsedRealtime()
-            val placeholder = PendingRequest(startMs = binderStart, shm = finalShm, binderCallMs = 0L)
+            val placeholder = PendingRequest(
+                startMs = binderStart,
+                shm = finalShm,
+                binderCallMs = 0L
+            )
             pending[requestId] = placeholder
 
             svc.infer(finalShm, bitmap.width, bitmap.height, requestId, cb)
@@ -382,7 +448,11 @@ class InferenceClient(
         } catch (e: Exception) {
             Log.e(TAG, "infer failed", e)
             val pendingReq = pending.remove(requestId)
-            if (pendingReq != null) closeShm(pendingReq.shm) else shm?.let { closeShm(it) }
+            if (pendingReq != null) {
+                closeShm(pendingReq.shm)
+            } else {
+                shm?.let { closeShm(it) }
+            }
             mainHandler.post {
                 onError(requestId, e.message ?: "infer exception")
             }
@@ -399,6 +469,7 @@ class InferenceClient(
     private fun saveStats(connected: Boolean) {
         val avgIpc: Long
         val avgE2e: Long
+
         synchronized(statsLock) {
             avgIpc = if (ipcTotalCount > 0) ipcTotalLatencyMs / ipcTotalCount else 0L
             avgE2e = if (ipcTotalCount > 0) e2eTotalLatencyMs / ipcTotalCount else 0L
@@ -444,6 +515,7 @@ class InferenceClient(
 
     companion object {
         const val TAG = "InferenceClient"
+        private const val SHM_POOL_MAX = 4
         private const val PREFS_NAME = "ipc_stats"
         private const val KEY_CONNECTED = "service_connected"
         private const val KEY_PID = "inference_pid"

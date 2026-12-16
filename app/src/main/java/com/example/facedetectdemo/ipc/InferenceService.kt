@@ -38,6 +38,9 @@ class InferenceService : Service() {
     @Volatile
     private var modelsReady = false
 
+    @Volatile
+    private var inferDelayMs = 0
+
     private fun createExecutor(size: Int): ExecutorService {
         val n = size.coerceIn(1, 8)
         return Executors.newFixedThreadPool(n) { r ->
@@ -53,6 +56,7 @@ class InferenceService : Service() {
         val detOk = nativeInitModel(assets)
         val liveOk = nativeInitLiveness(assets)
         val recOk = nativeInitFaceRec(assets)
+
         modelsReady = detOk && liveOk && recOk
         Log.i(TAG, "模型加载 det=$detOk live=$liveOk rec=$recOk modelsReady=$modelsReady")
     }
@@ -75,14 +79,32 @@ class InferenceService : Service() {
         override fun setThreadPoolSize(size: Int) {
             val n = size.coerceIn(1, 8)
             val old: ExecutorService?
+
             synchronized(executorLock) {
                 if (n == currentPoolSize) return
                 old = inferenceExecutor
                 inferenceExecutor = createExecutor(n)
                 currentPoolSize = n
             }
+
             old?.shutdown()
             Log.i(TAG, "切换线程池规模=$n pid=${Process.myPid()}")
+        }
+
+        override fun getPid(): Int {
+            return Process.myPid()
+        }
+
+        override fun crashForTest() {
+            Log.e(TAG, "crashForTest: 模拟推理进程崩溃 pid=${Process.myPid()}")
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                Process.killProcess(Process.myPid())
+            }, 150)
+        }
+
+        override fun setInferDelayMs(delayMs: Int) {
+            inferDelayMs = delayMs.coerceIn(0, 10000)
+            Log.i(TAG, "setInferDelayMs=$inferDelayMs pid=${Process.myPid()}")
         }
 
         override fun infer(
@@ -95,8 +117,13 @@ class InferenceService : Service() {
             if (shm == null || callback == null) {
                 try {
                     callback?.onError(requestId, "shm or callback is null")
+                } catch (e: Exception) {
+                    Log.e(TAG, "callback error", e)
                 } finally {
-                    try { shm?.close() } catch (_: Exception) {}
+                    try {
+                        shm?.close()
+                    } catch (_: Exception) {
+                    }
                 }
                 return
             }
@@ -106,8 +133,13 @@ class InferenceService : Service() {
             if (!modelsReady) {
                 try {
                     callback.onError(requestId, "模型加载失败")
+                } catch (e: Exception) {
+                    Log.e(TAG, "callback error", e)
                 } finally {
-                    try { shm.close() } catch (_: Exception) {}
+                    try {
+                        shm.close()
+                    } catch (_: Exception) {
+                    }
                 }
                 return
             }
@@ -117,47 +149,59 @@ class InferenceService : Service() {
                 "收到 infer req=$requestId pid=${Process.myPid()} binderThread=${Thread.currentThread().name} recv=$receiveTime ${width}x$height"
             )
 
+            val executor: ExecutorService
             synchronized(executorLock) {
-                inferenceExecutor.execute {
-                    val execStart = System.currentTimeMillis()
+                executor = inferenceExecutor
+            }
+
+            executor.execute {
+                val execStart = System.currentTimeMillis()
+                try {
+                    Log.i(
+                        TAG,
+                        "开始执行 req=$requestId worker=${Thread.currentThread().name} queueMs=${execStart - receiveTime}"
+                    )
+
+                    if (inferDelayMs > 0) {
+                        Log.w(TAG, "模拟超时延迟 ${inferDelayMs}ms req=$requestId")
+                        Thread.sleep(inferDelayMs.toLong())
+                    }
+
+                    val result = runThreeModels(shm, width, height, requestId)
+                    val finishTime = System.currentTimeMillis()
+
+                    Log.i(
+                        TAG,
+                        "完成 req=$requestId worker=${Thread.currentThread().name} " +
+                                "queueMs=${execStart - receiveTime} " +
+                                "serviceMs=${finishTime - receiveTime} " +
+                                "det=${result.detectMs} live=${result.liveMs} rec=${result.recMs}"
+                    )
+
+                    callback.onResult(
+                        requestId,
+                        result.faceCoords,
+                        result.faceCount,
+                        result.liveProb,
+                        result.printProb,
+                        result.replayProb,
+                        result.extractedFeature,
+                        result.detectMs,
+                        result.liveMs,
+                        result.recMs,
+                        result.totalMs,
+                        Process.myPid()
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "infer failed req=$requestId", e)
                     try {
-                        Log.i(
-                            TAG,
-                            "开始执行 req=$requestId worker=${Thread.currentThread().name} queueMs=${execStart - receiveTime}"
-                        )
-
-                        val result = runThreeModels(shm, width, height, requestId)
-                        val finishTime = System.currentTimeMillis()
-
-                        Log.i(
-                            TAG,
-                            "完成 req=$requestId worker=${Thread.currentThread().name} " +
-                                    "queueMs=${execStart - receiveTime} " +
-                                    "serviceMs=${finishTime - receiveTime} " +
-                                    "det=${result.detectMs} live=${result.liveMs} rec=${result.recMs}"
-                        )
-
-                        callback.onResult(
-                            requestId,
-                            result.faceCoords,
-                            result.faceCount,
-                            result.liveProb,
-                            result.printProb,
-                            result.replayProb,
-                            result.extractedFeature,
-                            result.detectMs,
-                            result.liveMs,
-                            result.recMs,
-                            result.totalMs,
-                            Process.myPid()
-                        )
-                    } catch (e: Exception) {
-                        Log.e(TAG, "infer failed req=$requestId", e)
-                        try {
-                            callback.onError(requestId, e.message ?: "infer failed")
-                        } catch (_: Exception) {}
-                    } finally {
-                        try { shm.close() } catch (_: Exception) {}
+                        callback.onError(requestId, e.message ?: "infer failed")
+                    } catch (_: Exception) {
+                    }
+                } finally {
+                    try {
+                        shm.close()
+                    } catch (_: Exception) {
                     }
                 }
             }
@@ -182,6 +226,7 @@ class InferenceService : Service() {
         bitmap.copyPixelsToBuffer(byteBuffer)
         val bytes = byteBuffer.array()
 
+        // 1. 人脸检测
         val detStart = System.currentTimeMillis()
         val resultCoords = nativeDetectFace(bytes, width, height)
         val detectMs = System.currentTimeMillis() - detStart
@@ -201,7 +246,7 @@ class InferenceService : Service() {
             )
         }
 
-        // 多脸：取置信度最高的一张
+        // 多张人脸：取置信度最高的一张
         val faceCount = resultCoords.size / 15
         var bestStart = 0
         var bestScore = -1f
@@ -214,7 +259,7 @@ class InferenceService : Service() {
         }
         val coords = resultCoords.copyOfRange(bestStart, bestStart + 15)
 
-        // 活体：2.7 倍裁剪 → 80×80
+        // 2. 活体检测：2.7 倍裁剪 → 80×80
         val liveStart = System.currentTimeMillis()
         val cx = (coords[0] + coords[2]) / 2f
         val cy = (coords[1] + coords[3]) / 2f
@@ -230,6 +275,7 @@ class InferenceService : Service() {
 
         val liveBitmap = Bitmap.createBitmap(bitmap, left, top, right - left, bottom - top)
         val scaledLive = Bitmap.createScaledBitmap(liveBitmap, 80, 80, true)
+
         val pixels = IntArray(80 * 80)
         scaledLive.getPixels(pixels, 0, 80, 0, 0, 80, 80)
 
@@ -244,6 +290,7 @@ class InferenceService : Service() {
         val liveScore = nativeCheckLiveness(rgbBytes, 80, 80).coerceIn(0f, 1f)
         val liveMs = System.currentTimeMillis() - liveStart
 
+        // 3. 特征提取：仅活体通过时
         val recStart = System.currentTimeMillis()
         val extractedFeature: FloatArray = if (liveScore > LIVENESS_THRESHOLD) {
             val aligned = alignFaceInternal(bitmap, coords)
@@ -333,6 +380,7 @@ class InferenceService : Service() {
         val out = Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         canvas.drawColor(Color.DKGRAY)
+
         return try {
             canvas.drawBitmap(srcBitmap, matrix, Paint())
             out

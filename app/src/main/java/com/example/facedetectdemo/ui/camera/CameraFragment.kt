@@ -171,6 +171,7 @@ class CameraFragment : Fragment() {
     }
 
     private fun initSingleProcess() {
+        MetricsManager.updateProcessMode(false)
         dualProcessMode = false
         val detOk = initModel(requireContext().assets)
         val liveOk = initLiveness(requireContext().assets)
@@ -196,6 +197,7 @@ class CameraFragment : Fragment() {
 
     private fun initDualProcess() {
         dualProcessMode = true
+        MetricsManager.updateProcessMode(true)
 
         ipcClient = InferenceClient(
             context = requireContext(),
@@ -878,6 +880,14 @@ class CameraFragment : Fragment() {
         watchdogExecutor.shutdownNow()
         ipcClient?.unbind()
         ipcClient = null
+    }
+
+    fun simulateInferenceCrash() {
+        if (!dualProcessMode) {
+            Toast.makeText(context, "单进程模式没有独立推理进程", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ipcClient?.crashServiceForTest()
     }
 
     companion object {

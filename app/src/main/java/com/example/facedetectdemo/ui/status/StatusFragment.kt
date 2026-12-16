@@ -42,23 +42,6 @@ class StatusFragment : Fragment() {
         val tvSemaphore = view.findViewById<TextView>(R.id.tvSemaphore)
         val tvDropped = view.findViewById<TextView>(R.id.tvDropped)
 
-        val tvTimeout = view.findViewById<TextView>(R.id.tvTimeout)
-        val btnThread1 = view.findViewById<android.widget.Button>(R.id.btnThread1)
-        val btnThread2 = view.findViewById<android.widget.Button>(R.id.btnThread2)
-        val btnThread4 = view.findViewById<android.widget.Button>(R.id.btnThread4)
-        val btnLimit1 = view.findViewById<android.widget.Button>(R.id.btnLimit1)
-        val btnLimit2 = view.findViewById<android.widget.Button>(R.id.btnLimit2)
-        val btnLimit4 = view.findViewById<android.widget.Button>(R.id.btnLimit4)
-
-        btnThread1.setOnClickListener { com.example.facedetectdemo.ui.camera.CameraFragment.setInferenceThreads(1) }
-        btnThread2.setOnClickListener { com.example.facedetectdemo.ui.camera.CameraFragment.setInferenceThreads(2) }
-        btnThread4.setOnClickListener { com.example.facedetectdemo.ui.camera.CameraFragment.setInferenceThreads(4) }
-
-        btnLimit1.setOnClickListener { com.example.facedetectdemo.ui.camera.CameraFragment.setMaxInFlight(1) }
-        btnLimit2.setOnClickListener { com.example.facedetectdemo.ui.camera.CameraFragment.setMaxInFlight(2) }
-        btnLimit4.setOnClickListener { com.example.facedetectdemo.ui.camera.CameraFragment.setMaxInFlight(4) }
-
-
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 MetricsManager.metrics.collect { metrics ->
@@ -70,9 +53,6 @@ class StatusFragment : Fragment() {
                     tvPid.text = "进程 PID: ${metrics.mainPid}"
                     tvThreads.text = "相机线程: ${metrics.cameraThreadName}\n推理线程: ${metrics.inferenceThreadName}"
                     tvFps.text = String.format("%.1f", metrics.fps)
-
-                    tvTimeout.text = "信号量超时释放次数: ${metrics.timeoutFrames}"
-                    tvThreads.text = "相机线程: ${metrics.cameraThreadName}\n推理线程池: ${metrics.inferenceThreadName} (规模 ${metrics.inferenceThreads})"
 
                     // 耗时数据与进度条同步 (max 设为 200ms，超过 200ms 会填满)
                     tvDetect.text = "人脸检测: ${metrics.detectMs} ms"

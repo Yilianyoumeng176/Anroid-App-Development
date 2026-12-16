@@ -11,10 +11,9 @@ find_package(ncnn REQUIRED)
 # 3. 编译原生库
 add_library(native-lib SHARED
         native-lib.cpp
-        scrfd.cpp        # <--- 加上这一行
+        scrfd.cpp
         liveness.cpp
         facerec.cpp
-        jni_liveness.cpp
 )
 
 # 4. 链接库

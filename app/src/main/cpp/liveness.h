@@ -2,16 +2,14 @@
 #define FACEDETECTDEMO_LIVENESS_H
 
 #include <net.h>
-#include <vector>
-#include <android/asset_manager.h>
 
 class Liveness {
 public:
     Liveness();
     bool load(AAssetManager* mgr, const char* param, const char* bin);
 
-    // 返回 [真人概率, 纸质打印概率, 屏幕重放概率]
-    std::vector<float> detect(const unsigned char* rgb_data, int width, int height);
+    // 输入 112x112 的对齐人脸（RGB），返回真人概率 (0.0~1.0)
+    float detect(const unsigned char* rgb_data, int width, int height);
 
 private:
     ncnn::Net net;
